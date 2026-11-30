@@ -26,6 +26,12 @@ Thanks for helping make this kit better. The bar here is simple: **everything in
   python3 tools/botview.py audit https://example.com --json > botview-smoke.json
   python3 -m json.tool botview-smoke.json > /dev/null
   ```
+  and the BotView unit tests from `tools/` — they stub the network
+  fetcher, so they need no network access:
+  ```console
+  cd tools
+  python3 -m unittest test_botview test_botview_overview -v
+  ```
   CI (`.github/workflows/ci.yml`) runs the same checks on every pull request: the BotView smoke test, then typecheck and the 107-test suite in `tools/`.
 
   > Note: `npm run typecheck` currently fails on `main` with 14 errors for the missing `@/components/SeoToolPage` and `@/components/ui` modules — a known bug (issue #35), not your change. Run it anyway so new errors in your own files are visible; the pre-existing errors are the same 14.
