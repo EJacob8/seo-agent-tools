@@ -31,6 +31,11 @@ LLMS_TXT = """# Example Site
 - [Blog](https://example.com/blog)
 """
 
+LLMS_TXT_FEW_LINKS = """# Example Site
+
+- [Home](https://example.com/)
+"""
+
 ROBOTS_ALLOW_ALL = "User-agent: *\nAllow: /\n"
 
 ROBOTS_BLOCK_ALL = "User-agent: *\nDisallow: /\n"
@@ -99,6 +104,25 @@ class PageParserTest(unittest.TestCase):
         self.assertEqual(p.meta_desc, "")
         self.assertEqual(p.canonical, "")
 
+    def test_meta_description_name_is_case_insensitive(self):
+        p = self.parse('<html><head><meta NAME="Description" '
+                       'content="Mixed case."></head><body></body></html>')
+        self.assertEqual(p.meta_desc, "Mixed case.")
+
+    def test_unclosed_h1_is_flushed_on_close(self):
+        p = self.parse("<html><body><h1>Unclosed")
+        self.assertEqual(p.h1, ["Unclosed"])
+
+    def test_multiple_json_ld_types_extracted(self):
+        p = self.parse("""<html><head>
+<script type="application/ld+json">{"@type": "Article"}</script>
+<script type="application/ld+json">{"@type": "FAQPage"}</script>
+<script>var x = "not json-ld";</script>
+<style>.hidden { display: none; }</style>
+</head><body><p>Visible.</p></body></html>""")
+        self.assertEqual(p.schema_types, ["Article", "FAQPage"])
+        self.assertEqual(p.text_parts, ["Visible."])
+
 
 class ParseRobotsTest(unittest.TestCase):
     def test_no_robots_txt_is_unknown(self):
@@ -130,6 +154,32 @@ class ParseRobotsTest(unittest.TestCase):
     def test_comments_and_case_insensitive_keys(self):
         robots = ("# comment\nUSER-AGENT: gptbot\nDISALLOW: /\n")
         verdicts = botview.parse_robots(robots)
+        self.assertEqual(verdicts["GPTBot"], "blocked")
+
+    def test_missing_robots_none_reports_unknown(self):
+        # #66 only tests "" — None takes the same falsy-text path.
+        verdicts = botview.parse_robots(None)
+        self.assertEqual(set(verdicts), set(botview.AI_BOTS))
+        self.assertTrue(all(v == "unknown (no robots.txt)"
+                            for v in verdicts.values()))
+
+    def test_one_group_can_block_several_bots(self):
+        verdicts = botview.parse_robots(
+            "User-agent: GPTBot\nUser-agent: ClaudeBot\nDisallow: /\n")
+        self.assertEqual(verdicts["GPTBot"], "blocked")
+        self.assertEqual(verdicts["ClaudeBot"], "blocked")
+        self.assertEqual(verdicts["CCBot"], "allowed (not blocked)")
+
+    def test_disallow_before_any_user_agent_blocks_nobody(self):
+        verdicts = botview.parse_robots(
+            "Disallow: /\nUser-agent: GPTBot\n")
+        self.assertEqual(verdicts["GPTBot"], "allowed (not blocked)")
+
+    def test_inline_comments_are_stripped(self):
+        # #66 tests a whole-line "# comment"; this tests trailing comments.
+        verdicts = botview.parse_robots(
+            "User-agent: GPTBot # the OpenAI crawler\n"
+            "Disallow: / # everything\n")
         self.assertEqual(verdicts["GPTBot"], "blocked")
 
 
@@ -191,6 +241,67 @@ class AuditTest(unittest.TestCase):
         self.assertFalse(by_name["Title tag"]["ok"])
         self.assertFalse(by_name["Exactly one H1"]["ok"])
         self.assertFalse(by_name["Structured data (JSON-LD)"]["ok"])
+
+    def test_scheme_is_added_when_missing(self):
+        self.stub(_audit_fixture())
+        r = botview.audit("example.com")
+        self.assertEqual(r["site"], "https://example.com")
+        self.assertEqual(r["score"], 100)
+
+    def test_llms_txt_must_start_with_a_heading(self):
+        self.stub(_audit_fixture(
+            llms=(200, "Example Site\n\nNo heading.\n")))
+        r = botview.audit("https://example.com")
+        # Present (200) but invalid: -16 -6, llms-full still counts.
+        self.assertEqual(r["score"], 78)
+        by_name = {c["check"]: c for c in r["checks"]}
+        self.assertFalse(by_name["llms.txt present & valid"]["ok"])
+        self.assertEqual(by_name["llms.txt present & valid"]["detail"],
+                         "found")
+
+    def test_llms_txt_needs_at_least_three_links(self):
+        self.stub(_audit_fixture(llms=(200, LLMS_TXT_FEW_LINKS)))
+        r = botview.audit("https://example.com")
+        self.assertEqual(r["score"], 94)
+        by_name = {c["check"]: c for c in r["checks"]}
+        self.assertTrue(by_name["llms.txt present & valid"]["ok"])
+        self.assertFalse(by_name["llms.txt links to key pages"]["ok"])
+        self.assertEqual(by_name["llms.txt links to key pages"]["detail"],
+                         "1 links listed")
+
+    def test_blocking_one_crawler_still_fails_the_check(self):
+        self.stub(_audit_fixture(robots=(200, ROBOTS_BLOCK_GPTBOT)))
+        r = botview.audit("https://example.com")
+        self.assertEqual(r["score"], 88)
+        self.assertEqual(r["ai_bots"]["GPTBot"], "blocked")
+        self.assertEqual(r["ai_bots"]["ClaudeBot"], "allowed (not blocked)")
+
+    def test_bare_page_scores_20(self):
+        # Distinct from #66's test_bare_page_scores_low (28): truly bare
+        # page, no robots.txt (404), no sitemap — only reachable (8) +
+        # crawlers-not-blocked (12).
+        bare = "<html><head></head><body></body></html>"
+        self.stub(_audit_fixture(page=bare, llms=(404, ""),
+                                 llms_full=(404, ""), robots=(404, ""),
+                                 sitemap=(404, "")))
+        r = botview.audit("https://example.com")
+        self.assertEqual(r["score"], 20)
+        self.assertEqual(r["max"], 100)
+        by_name = {c["check"]: c for c in r["checks"]}
+        self.assertFalse(by_name["Title tag"]["ok"])
+        self.assertFalse(by_name["Exactly one H1"]["ok"])
+        self.assertFalse(by_name["Structured data (JSON-LD)"]["ok"])
+        self.assertFalse(by_name["Readable text content"]["ok"])
+        self.assertFalse(by_name["Sitemap present"]["ok"])
+        self.assertEqual(r["ai_bots"]["GPTBot"], "unknown (no robots.txt)")
+
+    def test_homepage_fetch_failure_includes_error_detail(self):
+        # #66 only asserts "error" in r; this pins the detail string.
+        self.stub(_audit_fixture(page_status=None,
+                                 page="connection refused"))
+        r = botview.audit("https://example.com")
+        self.assertIn("error", r)
+        self.assertIn("connection refused", r["error"])
 
 
 if __name__ == "__main__":
