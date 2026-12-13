@@ -1,0 +1,11 @@
+{
+  "description": "Root package for the seo-agent-tools repo \u2014 the checker tools live under tools/ with their own package.json; the scripts here delegate into tools/ so npm commands work from the repo root.",
+  "name": "seo-agent-tools",
+  "private": true,
+  "scripts": {
+    "postinstall": "npm --prefix tools install",
+    "test": "npm --prefix tools test",
+    "typecheck": "npm --prefix tools run typecheck"
+  },
+  "version": "0.1.0"
+}

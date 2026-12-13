@@ -12,6 +12,10 @@ build/
 node_modules/
 .next/
 tools/.test-out/
+# The root package.json has no dependencies of its own, so `npm install` at
+# the repo root generates an empty lockfile — ignore it. (tools/ keeps its
+# own tracked package-lock.json.)
+/package-lock.json
 .DS_Store
 .idea/
 .vscode/
