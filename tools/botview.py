@@ -175,26 +175,51 @@ class PageParser(HTMLParser):
 
 def parse_robots(text):
     """Return {bot: 'allowed'|'blocked'|'not mentioned'} for AI bots."""
-    rules = {}
-    current = []
     if not text:
         return {b: "unknown (no robots.txt)" for b in AI_BOTS}
+    # Parse into user-agent groups (RFC 9309 section 2.2.1), mirroring
+    # parseRobotsFull in seo-tools.ts: consecutive User-agent lines share
+    # one group, and a User-agent line after any rule starts a new group.
+    # The old parser accumulated every agent it had ever seen, so a later
+    # group's "Disallow: /" also blocked agents from earlier groups --
+    # e.g. a wildcard group that only disallowed /admin/ was reported as
+    # blocking every AI crawler once a GPTBot-only block followed it.
+    groups = []  # [{"agents": [...], "disallow": [...], "allow": [...]}]
+    current = None
+    last_was_agent = False
     for line in text.splitlines():
         line = line.split("#")[0].strip()
         if not line or ":" not in line:
             continue
         k, v = [x.strip() for x in line.split(":", 1)]
-        if k.lower() == "user-agent":
-            current.append(v)
-        elif k.lower() == "disallow":
-            for agent in current:
-                if v == "/":
-                    rules[agent.lower()] = "blocked"
+        k = k.lower()
+        if k == "user-agent":
+            if current is None or not last_was_agent:
+                current = {"agents": [], "disallow": [], "allow": []}
+                groups.append(current)
+            current["agents"].append(v)
+            last_was_agent = True
+        else:
+            # A Sitemap line does not terminate a group (section 2.2.4):
+            # rules after it still belong to the current group.
+            last_was_agent = False
+            if current is not None and k in ("disallow", "allow"):
+                current[k].append(v)
     out = {}
     for bot in AI_BOTS:
-        # A wildcard "User-agent: *" rule applies to every bot.
-        out[bot] = rules.get(bot.lower(),
-                             rules.get("*", "allowed (not blocked)"))
+        # Groups naming the bot are merged; the wildcard "*" group is a
+        # fallback that applies only when no group names the bot, so an
+        # explicit "Allow: /" (or path-only rules) for one bot is not
+        # overridden by a wildcard "Disallow: /".
+        applicable = [g for g in groups
+                      if bot.lower() in (a.lower() for a in g["agents"])]
+        if not applicable:
+            applicable = [g for g in groups if "*" in g["agents"]]
+        # Only "Disallow: /" counts as blocking an AI crawler, and an
+        # equally specific "Allow: /" wins the tie.
+        blocked = (any("/" in g["disallow"] for g in applicable)
+                   and not any("/" in g["allow"] for g in applicable))
+        out[bot] = "blocked" if blocked else "allowed (not blocked)"
     return out
 
 
