@@ -12,6 +12,7 @@
 
 import { lookup } from "node:dns/promises";
 import net from "node:net";
+import { constants as zlibConstants, createGunzip } from "node:zlib";
 
 export type SeoToolId =
   | "technical"
@@ -251,7 +252,37 @@ interface FetchResult {
   redirects: number;
 }
 
-/** Fetch with manual redirect following; every hop is SSRF-checked. */
+/** True when `bytes` start with the gzip magic number (1f 8b). */
+function isGzip(bytes: Uint8Array): boolean {
+  return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+/**
+ * Decompress a gzip file to text, stopping at `maxChars`. A truncated stream
+ * (the compressed body was capped) yields what it has; a corrupt one throws.
+ */
+async function gunzipText(data: Uint8Array, maxChars: number): Promise<string> {
+  const gunzip = createGunzip({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
+  gunzip.end(data);
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of gunzip) {
+    text += decoder.decode(chunk as Uint8Array, { stream: true });
+    if (text.length > maxChars) {
+      gunzip.destroy();
+      return text.slice(0, maxChars);
+    }
+  }
+  return text + decoder.decode();
+}
+
+/**
+ * Fetch with manual redirect following; every hop is SSRF-checked.
+ *
+ * A body that is a gzip file (a `sitemap.xml.gz` served as is, detected by
+ * its magic bytes rather than the URL) is decompressed before it is returned.
+ * HTTP `Content-Encoding: gzip` is already undone by `fetch` itself.
+ */
 export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<FetchResult> {
   let current = input;
   let redirects = 0;
@@ -293,9 +324,25 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<Fetc
       if (res.body) {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
+        let gzipped: Uint8Array[] | null = null;
+        let gzippedBytes = 0;
+        let first = true;
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (first) {
+            first = false;
+            if (isGzip(value)) gzipped = [];
+          }
+          if (gzipped) {
+            gzipped.push(value);
+            gzippedBytes += value.length;
+            if (gzippedBytes > maxBody) {
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+            continue;
+          }
           body += decoder.decode(value, { stream: true });
           if (body.length > maxBody) {
             body = body.slice(0, maxBody);
@@ -303,7 +350,8 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<Fetc
             break;
           }
         }
-        body += decoder.decode();
+        if (gzipped) body = await gunzipText(Buffer.concat(gzipped), maxBody);
+        else body += decoder.decode();
       } else {
         body = (await res.text()).slice(0, maxBody);
       }

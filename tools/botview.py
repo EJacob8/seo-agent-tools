@@ -21,6 +21,7 @@ import ssl
 import sys
 import urllib.request
 import urllib.error
+import zlib
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 
@@ -32,6 +33,27 @@ UA = "BotView/0.1 (+https://github.com/rootsiemen/botview)"
 AI_BOTS = ["OAI-SearchBot", "ChatGPT-User", "Claude-SearchBot",
            "PerplexityBot", "GPTBot", "ClaudeBot", "Google-Extended",
            "CCBot", "Bytespider", "Meta-ExternalAgent"]
+
+
+MAX_BODY_BYTES = 2_000_000
+
+
+def _decode_body(raw):
+    """Decode a fetched body as UTF-8 text.
+
+    A body that is a gzip file (a sitemap.xml.gz served as is, detected by
+    its magic bytes 1f 8b rather than the URL) is decompressed first, up to
+    MAX_BODY_BYTES of output. A corrupt one decodes to "" so callers report
+    no content instead of parsing compressed bytes. HTTP Content-Encoding
+    is not involved: neither fetcher asks for it.
+    """
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(
+                raw, MAX_BODY_BYTES)
+        except zlib.error:
+            return ""
+    return raw.decode("utf-8", "replace")
 
 
 def _fetch_curl(url, timeout):
@@ -47,8 +69,9 @@ def _fetch_curl(url, timeout):
             ["curl", "-s", "-L", "--http2", "--max-time", str(timeout),
              "-A", UA, "-w", "\n%{http_code}", url],
             capture_output=True, timeout=timeout + 5)
-        body, _, code = out.stdout.decode("utf-8", "replace").rpartition("\n")
-        return int(code) if code.isdigit() else None, body
+        raw, _, code = out.stdout.rpartition(b"\n")
+        code = code.decode("ascii", "replace")
+        return int(code) if code.isdigit() else None, _decode_body(raw)
     except Exception as e:  # noqa: BLE001
         return None, str(e)
 
@@ -62,8 +85,8 @@ def fetch(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-            raw = r.read(2_000_000)
-            return r.status, raw.decode("utf-8", "replace")
+            raw = r.read(MAX_BODY_BYTES)
+            return r.status, _decode_body(raw)
     except urllib.error.HTTPError as e:
         return e.code, ""
     except Exception:  # noqa: BLE001
