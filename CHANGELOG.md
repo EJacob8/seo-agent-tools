@@ -71,6 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - BotView now parses robots.txt into user-agent groups (RFC 9309): a later group's `Disallow: /` no longer blocks agents from earlier groups, and a bot with its own group (e.g. `Allow: /`) is no longer overridden by a wildcard `Disallow: /` (2026-12-13).
+- BotView now recognises JSON-LD script blocks whose `type` differs only in case, surrounding whitespace, or MIME parameters (`Application/LD+JSON`, `application/ld+json; charset=utf-8`); previously only an exact `application/ld+json` was detected and such pages wrongly lost the 10-point Structured data check (2026-12-13).
 - Headings inside comments and non-rendered HTML blocks are now ignored by the structure and on-page checks (#169) (2026-12-12).
 - Commas inside `srcset` candidate URLs are now preserved, so CDN transform and data-URI URLs are no longer split (#170) (2026-12-12).
 - Technical checker now resolves relative canonical hrefs before checking the target (#163) (2026-12-12).
