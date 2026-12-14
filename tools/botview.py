@@ -103,7 +103,15 @@ class PageParser(HTMLParser):
             self._in_h1 = True
         elif tag in ("script", "style", "noscript"):
             self._skip += 1
-            if a.get("type") == "application/ld+json":
+            # A script type is a MIME type: its essence is
+            # case-insensitive and may carry parameters, so
+            # "Application/LD+JSON" and
+            # "application/ld+json; charset=utf-8" are JSON-LD too.
+            # An exact string match missed them and the audit wrongly
+            # reported "Structured data (JSON-LD): none found"
+            # (10 points) on such pages.
+            mime = (a.get("type") or "").split(";", 1)[0].strip().lower()
+            if tag == "script" and mime == "application/ld+json":
                 self._in_ldjson = True
         elif tag == "meta" and a.get("name", "").lower() == "description":
             self.meta_desc = a.get("content", "")
