@@ -109,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fixed (#23) (2026-11-30).
 
 ### Changed
+- The schema-gaps skill now ignores commented-out and `<template>` JSON-LD blocks, handles `@graph` types, and covers required fields for unlisted types (#99) (2026-12-13).
 - The content-clusters skill is now a full step-by-step workflow (#50, fixes #17) (2026-11-30).
 - The local-seo skill is now a full step-by-step workflow (#37, fixes #16) (2026-11-30).
 - The schema-gaps skill is now a full step-by-step workflow (#55, fixes #15) (2026-11-30).
