@@ -351,13 +351,10 @@ function stripTags(s: string): string {
     .trim();
 }
 
+// Same non-rendered blocks as the headings and readability helpers: comments,
+// script, style, noscript, inert <template> content and SVG labels.
 function visibleText(html: string): string {
-  const noScripts = html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ");
-  return stripTags(noScripts);
+  return stripTags(stripNonRenderedBlocks(html));
 }
 
 function attr(tag: string, name: string): string | null {
