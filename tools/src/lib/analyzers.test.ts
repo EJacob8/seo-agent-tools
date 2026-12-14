@@ -145,6 +145,43 @@ describe("schema analyzer", () => {
     assert.match(result.summary, /No usable structured data on this page/);
   });
 
+  it("recognises JSON-LD whose type has MIME parameters, whitespace, other case or no quotes", async (t) => {
+    const types = [
+      `type="application/ld+json; charset=utf-8"`,
+      `type=" application/ld+json "`,
+      `type="Application/LD+JSON"`,
+      `type=application/ld+json`,
+    ];
+    for (const type of types) {
+      const body = SCHEMA_GOOD_HTML.replace(`type="application/ld+json"`, type);
+      assert.notEqual(body, SCHEMA_GOOD_HTML);
+      const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body } }));
+      try {
+        const result = await runSeoCheck("schema", { url: `${ORIGIN}/` });
+        assert.equal(result.score, 95, type);
+        assert.equal(checkStatus(result, "JSON-LD present"), "pass", type);
+        assert.equal(checkStatus(result, "Schema types found"), "pass", type);
+      } finally {
+        restore();
+      }
+    }
+  });
+
+  it("ignores non-JSON-LD scripts and still counts invalid JSON in a recognised block", async (t) => {
+    const body = `<!doctype html><html><head><title>Schema test page</title></head><body>
+<script type="application/json">{"@type":"Article"}</script>
+<script type="text/javascript">var x = 1;</script>
+<script data-type="application/ld+json">{"@type":"Article"}</script>
+<script type="application/ld+json; charset=utf-8">{invalid json</script>
+<h1>Schema test page</h1></body></html>`;
+    t.after(installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body } })));
+    const result = await runSeoCheck("schema", { url: `${ORIGIN}/` });
+    const present = result.checks.find((c) => c.label === "JSON-LD present");
+    assert.equal(present?.status, "pass");
+    assert.match(present?.detail ?? "", /^1 JSON-LD block found/);
+    assert.equal(checkStatus(result, "JSON-LD is valid JSON"), "fail");
+  });
+
   it("scores 25 with no structured data at all", async (t) => {
     const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: SCHEMA_NONE_HTML } }));
     t.after(restore);
