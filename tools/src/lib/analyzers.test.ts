@@ -12,6 +12,7 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { gzipSync } from "node:zlib";
 import { runSeoCheck } from "./seo-tools";
 import {
   BAD_HTML,
@@ -280,6 +281,50 @@ describe("sitemap analyzer", () => {
     assert.equal(checkStatus(result, "URL count"), "pass");
     assert.equal(checkStatus(result, "Sampled URLs are live"), "pass");
     assert.ok((result.items ?? []).some((i) => i.label === "https://example.com/?a=1&b=2"));
+  });
+
+  it("reads a gzipped sitemap declared in robots.txt", async (t) => {
+    const restore = installFetchStub(
+      goodPageRoutes({
+        [`${ORIGIN}/sitemap.xml`]: { status: 404, body: "" },
+        [`${ORIGIN}/robots.txt`]: { status: 200, body: `User-Agent: *\nDisallow:\nSitemap: ${ORIGIN}/sitemap.xml.gz\n` },
+        [`${ORIGIN}/sitemap.xml.gz`]: { status: 200, body: gzipSync(SITEMAP_XML) },
+      }),
+    );
+    t.after(restore);
+    const result = await runSeoCheck("sitemap", { url: `${ORIGIN}/` });
+    assert.equal(result.score, 100);
+    assert.equal(checkStatus(result, "Sitemap exists"), "pass");
+    assert.equal(checkStatus(result, "URL count"), "pass");
+    assert.equal(checkStatus(result, "Sampled URLs are live"), "pass");
+    assert.match(result.summary, /2 URLs/);
+  });
+
+  it("reads gzipped child sitemaps of a sitemap index", async (t) => {
+    const index = `<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap><loc>${ORIGIN}/sitemap-pages.xml.gz</loc></sitemap>
+</sitemapindex>`;
+    const restore = installFetchStub(
+      goodPageRoutes({
+        [`${ORIGIN}/sitemap.xml`]: { status: 200, body: index },
+        [`${ORIGIN}/sitemap-pages.xml.gz`]: { status: 200, body: gzipSync(SITEMAP_XML) },
+      }),
+    );
+    t.after(restore);
+    const result = await runSeoCheck("sitemap", { url: `${ORIGIN}/` });
+    const count = result.checks.find((c) => c.label === "URL count");
+    assert.equal(count?.status, "pass");
+    assert.match(count?.detail ?? "", /counted 2 URLs/);
+  });
+
+  it("reports no URLs instead of throwing for a corrupt gzip sitemap", async (t) => {
+    const corrupt = Uint8Array.from([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02, 0x03]);
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/sitemap.xml`]: { status: 200, body: corrupt } }));
+    t.after(restore);
+    const result = await runSeoCheck("sitemap", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Sitemap exists"), "pass");
+    assert.equal(checkStatus(result, "URL count"), "fail");
   });
 
   it("scores 0 with no sitemap and none declared in robots.txt", async (t) => {

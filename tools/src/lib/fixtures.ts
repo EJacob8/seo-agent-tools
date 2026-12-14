@@ -188,7 +188,8 @@ export const COMPETITOR_HTML = `<!doctype html>
 
 export interface StubRoute {
   status: number;
-  body: string;
+  /** Text, or raw bytes such as a gzipped sitemap. */
+  body: string | Uint8Array<ArrayBuffer>;
 }
 
 /**
