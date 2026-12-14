@@ -167,6 +167,41 @@ class ParseRobotsTest(unittest.TestCase):
         verdicts = botview.parse_robots(robots)
         self.assertEqual(verdicts["GPTBot"], "blocked")
 
+    def test_later_group_does_not_block_earlier_wildcard_group(self):
+        # A User-agent line after rules starts a new group (RFC 9309
+        # section 2.2.1): GPTBot's block must not leak into the earlier
+        # "*" group, which only disallows /admin/.
+        robots = ("User-agent: *\nDisallow: /admin/\n\n"
+                  "User-agent: GPTBot\nDisallow: /\n")
+        verdicts = botview.parse_robots(robots)
+        self.assertEqual(verdicts["GPTBot"], "blocked")
+        self.assertEqual(verdicts["ClaudeBot"], "allowed (not blocked)")
+        self.assertEqual(verdicts["PerplexityBot"], "allowed (not blocked)")
+
+    def test_specific_group_overrides_wildcard_block(self):
+        # The "*" group is a fallback only: a bot with its own group
+        # follows that group, not the wildcard block.
+        robots = ("User-agent: *\nDisallow: /\n\n"
+                  "User-agent: GPTBot\nAllow: /\n")
+        verdicts = botview.parse_robots(robots)
+        self.assertEqual(verdicts["GPTBot"], "allowed (not blocked)")
+        self.assertEqual(verdicts["ClaudeBot"], "blocked")
+
+    def test_specific_path_only_group_overrides_wildcard_block(self):
+        robots = ("User-agent: *\nDisallow: /\n\n"
+                  "User-agent: GPTBot\nDisallow: /admin/\n")
+        verdicts = botview.parse_robots(robots)
+        self.assertEqual(verdicts["GPTBot"], "allowed (not blocked)")
+        self.assertEqual(verdicts["ClaudeBot"], "blocked")
+
+    def test_consecutive_user_agents_share_one_group(self):
+        robots = ("User-agent: GPTBot\nUser-agent: ClaudeBot\n"
+                  "Disallow: /\n")
+        verdicts = botview.parse_robots(robots)
+        self.assertEqual(verdicts["GPTBot"], "blocked")
+        self.assertEqual(verdicts["ClaudeBot"], "blocked")
+        self.assertEqual(verdicts["PerplexityBot"], "allowed (not blocked)")
+
 
 class AuditTest(unittest.TestCase):
     def setUp(self):
