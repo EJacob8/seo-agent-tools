@@ -270,6 +270,20 @@ describe("on-page analyzer", () => {
     assert.equal(checkStatus(result, "H2 / H3 structure"), "fail");
   });
 
+  it("leaves template and svg text out of the word count", async (t) => {
+    const body = `<body>
+      <!-- ${"comment ".repeat(400)} -->
+      <template><p>${"template ".repeat(400)}</p></template>
+      <svg viewBox="0 0 10 10"><text>${"label ".repeat(400)}</text></svg>
+      <script>const s = "${"script ".repeat(400)}";</script>
+      <p>Real.</p></body>`;
+    t.after(installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body } })));
+    const result = await runSeoCheck("onpage", { url: `${ORIGIN}/` });
+    const wordCount = result.checks.find((c) => c.label === "Word count");
+    assert.equal(wordCount?.status, "fail");
+    assert.match(wordCount?.detail ?? "", /^1 words of readable text\./);
+  });
+
   it("scores 100 for the well-formed page", async (t) => {
     const restore = installFetchStub(goodPageRoutes());
     t.after(restore);
