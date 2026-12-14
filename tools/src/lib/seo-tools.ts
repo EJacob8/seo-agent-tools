@@ -950,19 +950,30 @@ interface TypedSchemaNode {
   node: Record<string, unknown>;
 }
 
+// A script `type` is a MIME type: its essence is case-insensitive and it may
+// carry parameters, so `Application/LD+JSON`, ` application/ld+json ` and
+// `application/ld+json; charset=utf-8` are JSON-LD too (as in BotView). The
+// attribute may also be unquoted.
+function isJsonLdScript(attrs: string): boolean {
+  const m = attrs.match(/(?:^|\s)type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+  const type = m ? (m[1] ?? m[2] ?? m[3] ?? "") : "";
+  return type.split(";")[0].trim().toLowerCase() === "application/ld+json";
+}
+
 function readJsonLd(html: string) {
-  const blocks = html.match(/<script[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) ?? [];
   const parsed: unknown[] = [];
+  let blockCount = 0;
   let invalid = 0;
-  for (const block of blocks) {
-    const inner = block.replace(/<script[^>]*>/i, "").replace(/<\/script>/i, "").trim();
+  for (const [, attrs, inner] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
+    if (!isJsonLdScript(attrs)) continue;
+    blockCount++;
     try {
-      parsed.push(JSON.parse(inner));
+      parsed.push(JSON.parse(inner.trim()));
     } catch {
       invalid++;
     }
   }
-  return { blockCount: blocks.length, parsed, invalid };
+  return { blockCount, parsed, invalid };
 }
 
 function collectSchemaNodes(parsed: unknown[]): TypedSchemaNode[] {
