@@ -103,6 +103,24 @@ class PageParserTest(unittest.TestCase):
         p = self.parse(PERFECT_PAGE)
         self.assertEqual(p.schema_types, ["Article"])
 
+    def test_json_ld_type_case_whitespace_and_params(self):
+        # A script type is a MIME type: the essence is
+        # case-insensitive and may carry parameters.
+        for type_attr in ("Application/LD+JSON",
+                          " application/ld+json ",
+                          "application/ld+json; charset=utf-8"):
+            with self.subTest(type=type_attr):
+                p = self.parse(
+                    f'<script type="{type_attr}">'
+                    '{"@type": "Article"}</script>')
+                self.assertEqual(p.schema_types, ["Article"])
+
+    def test_non_json_ld_script_type_ignored(self):
+        p = self.parse(
+            '<script type="application/json; charset=utf-8">'
+            '{"@type": "Article"}</script>')
+        self.assertEqual(p.schema_types, [])
+
     def test_json_ld_array_types_extracted(self):
         p = self.parse(
             '<script type="application/ld+json">'
