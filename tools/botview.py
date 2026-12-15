@@ -113,10 +113,27 @@ class PageParser(HTMLParser):
         self._in_h1 = False
         self._skip = 0
         self._in_ldjson = False
+        # Depth inside <template> (inert: its content is not rendered
+        # until cloned by script) and inside inline <svg>, whose
+        # <title> is the graphic's accessible name, not the document
+        # title. Neither may supply the page title / H1 / links /
+        # structured data the audit scores.
+        self._template_depth = 0
+        self._svg_depth = 0
+        self._in_svg_title = 0
 
     def handle_starttag(self, tag, attrs):
+        if tag == "template":
+            self._template_depth += 1
+            return
+        if self._template_depth:
+            return
         a = dict(attrs)
-        if tag == "title":
+        if tag == "svg":
+            self._svg_depth += 1
+        elif tag == "title" and self._svg_depth:
+            self._in_svg_title += 1
+        elif tag == "title":
             self._in_title = True
         elif tag == "h1":
             # A second <h1> before the first closes starts a new heading —
@@ -149,7 +166,16 @@ class PageParser(HTMLParser):
             self.links.append(a["href"])
 
     def handle_endtag(self, tag):
-        if tag == "title":
+        if tag == "template":
+            self._template_depth = max(0, self._template_depth - 1)
+            return
+        if self._template_depth:
+            return
+        if tag == "svg":
+            self._svg_depth = max(0, self._svg_depth - 1)
+        elif tag == "title" and self._in_svg_title:
+            self._in_svg_title -= 1
+        elif tag == "title":
             self._in_title = False
         elif tag == "h1":
             self._in_h1 = False
@@ -160,6 +186,8 @@ class PageParser(HTMLParser):
                 self._in_ldjson = False
 
     def handle_data(self, data):
+        if self._template_depth or self._in_svg_title:
+            return
         if self._in_ldjson:
             for m in re.findall(r'"@type"\s*:\s*"([^"]+)"', data):
                 self.schema_types.append(m)
