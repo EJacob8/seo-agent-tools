@@ -212,8 +212,10 @@ tools/
     │       readability-checker/        serp-preview-checker/
     │       security-headers-checker/
     └── components/
-        └── SeoToolRunner.tsx       — the shared client component: URL form,
-                                      run state, and the scored results list
+        ├── SeoToolRunner.tsx       — the shared client component: URL form,
+        │                             run state, and the scored results list
+        ├── SeoToolPage.tsx         — the page shell every tool page renders
+        └── ui.tsx                  — the button primitives the pages import
 ```
 
 How a check runs end to end: a tool page renders `SeoToolRunner` with its tool
