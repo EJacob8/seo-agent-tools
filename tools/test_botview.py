@@ -152,6 +152,47 @@ class PageParserTest(unittest.TestCase):
         self.assertEqual(p.meta_desc, "")
         self.assertEqual(p.canonical, "")
 
+    def test_svg_title_is_not_the_document_title(self):
+        # An inline SVG's <title> is the graphic's accessible name.
+        # With no document title it must not earn the Title tag check,
+        # and its text is not readable page copy either.
+        p = self.parse("<html><head></head><body>"
+                       "<svg><title>Search icon</title></svg>"
+                       "<p>Readable copy.</p></body></html>")
+        self.assertEqual(p.title, "")
+        self.assertEqual(p.text_parts, ["Readable copy."])
+
+    def test_svg_title_not_appended_to_document_title(self):
+        p = self.parse("<html><head><title>Real Page Title</title></head>"
+                       "<body><svg><title>Menu</title></svg>"
+                       "<h1>Heading</h1></body></html>")
+        self.assertEqual(p.title, "Real Page Title")
+        self.assertEqual(p.h1, ["Heading"])
+
+    def test_template_content_is_inert(self):
+        # <template> content is not rendered until cloned by script,
+        # so it must not supply the title, H1, links, structured data
+        # or readable text the audit scores.
+        p = self.parse(
+            "<html><head><title>Real</title></head><body>"
+            "<template><title>Template Title</title>"
+            "<h1>Template H1</h1><a href=\"/tpl\">t</a>"
+            "<script type=\"application/ld+json\">"
+            "{\"@type\": \"Product\"}</script></template>"
+            "<p>Body copy.</p></body></html>")
+        self.assertEqual(p.title, "Real")
+        self.assertEqual(p.h1, [])
+        self.assertEqual(p.links, [])
+        self.assertEqual(p.schema_types, [])
+        self.assertEqual(p.text_parts, ["Body copy."])
+
+    def test_nested_template_stays_inert_until_outer_closes(self):
+        p = self.parse(
+            "<body><template><template><h1>Inner</h1></template>"
+            "<h1>Still inert</h1></template>"
+            "<h1>Real Heading</h1></body>")
+        self.assertEqual(p.h1, ["Real Heading"])
+
 
 class ParseRobotsTest(unittest.TestCase):
     def test_no_robots_txt_is_unknown(self):

@@ -70,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial project README (2026-11-26).
 
 ### Fixed
+- BotView no longer treats an inline SVG's `<title>` (the graphic's accessible name) as the document title — a page with no `<title>` but an icon gained the Title tag points, and icon names were appended to real titles (`Real Page TitleMenu`) — and inert `<template>` content no longer supplies the title, H1, links, structured data or readable text the audit scores (2026-12-14).
 - Word counts in the On-Page, AI Readiness, Local SEO, Competitor and Content Brief checks no longer include inert `<template>` content or SVG `<text>` labels; `visibleText()` now strips the same non-rendered blocks as the headings check (#182) (2026-12-14).
 - The Schema, Local SEO and Competitor checks now recognise JSON-LD script blocks whose `type` has MIME parameters, surrounding whitespace, other letter case or no quotes (`application/ld+json; charset=utf-8`, `type=application/ld+json`), matching BotView; such pages were reported as having no structured data (#181) (2026-12-14).
 - Gzipped sitemaps (`sitemap.xml.gz`, declared in robots.txt or listed in a sitemap index) are now decompressed before their `<loc>` entries are read, in the Sitemap checker and in BotView's sitemap collection; they used to be decoded as text and report 0 URLs. Detection uses the gzip magic bytes, and a corrupt file reports no URLs instead of failing (#183) (2026-12-14).
