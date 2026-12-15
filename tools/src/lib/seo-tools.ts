@@ -423,12 +423,12 @@ function tagContents(html: string, name: string): string[] {
 }
 
 function getTitle(html: string): string | null {
-  const t = tagContents(html, "title")[0];
+  const t = tagContents(stripNonRenderedBlocks(html), "title")[0];
   return t ? t : null;
 }
 
 function getMeta(html: string, key: string, byProperty = false): string | null {
-  for (const tag of allTags(html, "meta")) {
+  for (const tag of allTags(stripNonRenderedBlocks(html), "meta")) {
     const k = byProperty ? attr(tag, "property") : attr(tag, "name");
     if (k && k.toLowerCase() === key.toLowerCase()) return attr(tag, "content");
   }
@@ -436,7 +436,7 @@ function getMeta(html: string, key: string, byProperty = false): string | null {
 }
 
 function getCanonical(html: string): string | null {
-  for (const tag of allTags(html, "link")) {
+  for (const tag of allTags(stripNonRenderedBlocks(html), "link")) {
     const rel = attr(tag, "rel");
     if (rel && rel.toLowerCase().split(/\s+/).includes("canonical")) return attr(tag, "href");
   }
@@ -530,8 +530,9 @@ export function collectImages(html: string, base: string): ImgInfo[] {
   // picture's <source> candidates are credited to the <img> inside it,
   // while alt/dimensions/lazy keep reading from that <img> as before.
   const re = /<picture\b[^>]*>[\s\S]*?<\/picture>|<img\b[^>]*>/gi;
+  const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
+  while ((m = re.exec(renderedHtml))) {
     const block = m[0];
     const isPicture = /^<picture\b/i.test(block);
     const tag = isPicture ? allTags(block, "img")[0] : block;
@@ -594,7 +595,7 @@ function countLinks(html: string, finalUrl: string): { internal: number; externa
   let internal = 0;
   let external = 0;
   const origin = new URL(finalUrl).origin;
-  for (const tag of allTags(html, "a")) {
+  for (const tag of allTags(stripNonRenderedBlocks(html), "a")) {
     const href = attr(tag, "href");
     if (!href || href.startsWith("#") || /^(mailto|tel|javascript):/i.test(href)) continue;
     try {
@@ -917,7 +918,7 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
       2,
     ),
   );
-  const h1s = tagContents(html, "h1");
+  const h1s = tagContents(stripNonRenderedBlocks(html), "h1");
   checks.push(
     mk(
       "H1 heading",
@@ -1594,8 +1595,9 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
   checks.push(
     mk("Semantic HTML structure", semantic.length >= 3 ? "pass" : semantic.length > 0 ? "warn" : "fail", `Semantic landmarks found: ${semantic.map((s) => s.slice(1)).join(", ") || "none"}. Landmarks help machines segment and quote content.`),
   );
-  const h1s = tagContents(html, "h1");
-  const h2s = tagContents(html, "h2");
+  const headingHtml = stripNonRenderedBlocks(html);
+  const h1s = tagContents(headingHtml, "h1");
+  const h2s = tagContents(headingHtml, "h2");
   checks.push(
     mk(
       "Clear headings to quote",
@@ -1733,8 +1735,9 @@ export function collectLinks(html: string, finalUrl: string): LinkInfo[] {
   const out: LinkInfo[] = [];
   const origin = new URL(finalUrl).origin;
   const re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
+  while ((m = re.exec(renderedHtml))) {
     const tag = `<a${m[1]}>`;
     const href = attr(tag, "href");
     if (!href || href.startsWith("#") || /^(mailto|tel|javascript):/i.test(href)) continue;
@@ -2021,8 +2024,8 @@ function buildProfile(label: string, page: FetchResult): PageProfile {
     titleLen: title?.length ?? 0,
     descLen: desc?.length ?? 0,
     words,
-    h1: tagContents(html, "h1").length,
-    h2: tagContents(html, "h2").length,
+    h1: tagContents(stripNonRenderedBlocks(html), "h1").length,
+    h2: tagContents(stripNonRenderedBlocks(html), "h2").length,
     schemaTypes: [...types].sort(),
     internal: links.internal,
     external: links.external,
@@ -2133,8 +2136,9 @@ async function analyzeBrief(keywordRaw: string, page: FetchResult | null, url: s
   if (page) {
     const html = page.body;
     const title = (getTitle(html) ?? "").toLowerCase();
-    const h1s = tagContents(html, "h1").map((h) => h.toLowerCase());
-    const h2s = tagContents(html, "h2").map((h) => h.toLowerCase());
+    const headingHtml = stripNonRenderedBlocks(html);
+    const h1s = tagContents(headingHtml, "h1").map((h) => h.toLowerCase());
+    const h2s = tagContents(headingHtml, "h2").map((h) => h.toLowerCase());
     const text = visibleText(html);
     currentWords = text ? text.split(/\s+/).filter(Boolean).length : 0;
     const occurrences = kw ? (text.toLowerCase().split(kw).length - 1) : 0;
@@ -2511,14 +2515,15 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
 /* ---------------- 16. SERP preview ---------------- */
 
 export function extractTitle(html: string): string | null {
-  const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const m = stripNonRenderedBlocks(html).match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   return m ? stripTags(m[1]).replace(/\s+/g, " ").trim() || null : null;
 }
 
 export function extractMetaDescription(html: string): string | null {
   const re = /<meta\b[^>]*>/gi;
+  const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
+  while ((m = re.exec(renderedHtml))) {
     if ((attr(m[0], "name") ?? "").toLowerCase() === "description") {
       const content = attr(m[0], "content");
       return content ? content.trim() || null : null;
