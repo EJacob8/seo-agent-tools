@@ -11,8 +11,10 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   assertSafeUrl,
+  collectHeadings,
   collectImages,
   collectLinks,
+  extractMetaDescription,
   isPrivateIp,
   normalizeUrl,
   runSeoCheck,
@@ -189,6 +191,25 @@ describe("collectLinks", () => {
     assert.equal(links[0].anchor, "(no anchor text)");
   });
 
+  it("keeps a link when a quoted attribute value contains >", () => {
+    const doubleQuoted = collectLinks(
+      `<a title="a > b" href="/inside">Inside</a>`,
+      `${ORIGIN}/`,
+    );
+    assert.deepEqual(
+      doubleQuoted.map((l) => l.href),
+      [`${ORIGIN}/inside`],
+    );
+    const singleQuoted = collectLinks(
+      `<a title='a > b' href='/inside'>Inside</a>`,
+      `${ORIGIN}/`,
+    );
+    assert.deepEqual(
+      singleQuoted.map((l) => l.href),
+      [`${ORIGIN}/inside`],
+    );
+  });
+
   it("resolves relative hrefs against the final URL", () => {
     const html = `<a href="sibling">Sibling</a><a href="../up">Up</a>`;
     const links = collectLinks(html, `${ORIGIN}/dir/page`);
@@ -263,6 +284,38 @@ describe("collectImages — srcset and <picture>", () => {
     assert.deepEqual(images.map((i) => i.src), [`${ORIGIN}/a.jpg`, `${ORIGIN}/b.jpg`, `${ORIGIN}/c.png`]);
     assert.deepEqual(images.map((i) => i.format), ["jpg", "avif", "png"]);
     assert.equal(images[2].lazy, true);
+  });
+});
+
+describe("quoted > inside attribute values", () => {
+  it("keeps image src, format and dimensions after a quoted >", () => {
+    const [doubleQuoted] = collectImages(
+      `<img alt="2 > 1" src="/a.webp" width="10" height="10">`,
+      `${ORIGIN}/`,
+    );
+    assert.equal(doubleQuoted.src, `${ORIGIN}/a.webp`);
+    assert.equal(doubleQuoted.alt, "2 > 1");
+    assert.equal(doubleQuoted.format, "webp");
+    assert.equal(doubleQuoted.hasDims, true);
+
+    const [singleQuoted] = collectImages(
+      `<img alt='2 > 1' src='/a.webp' width='10' height='10'>`,
+      `${ORIGIN}/`,
+    );
+    assert.equal(singleQuoted.src, `${ORIGIN}/a.webp`);
+    assert.equal(singleQuoted.alt, "2 > 1");
+    assert.equal(singleQuoted.format, "webp");
+    assert.equal(singleQuoted.hasDims, true);
+  });
+
+  it("keeps meta and heading scans intact after a quoted >", () => {
+    assert.equal(
+      extractMetaDescription(`<meta content="2 > 1 reasons" name="description">`),
+      "2 > 1 reasons",
+    );
+    assert.deepEqual(collectHeadings(`<h1 title="a > b">Hello</h1>`), [
+      { level: 1, text: "Hello" },
+    ]);
   });
 });
 
