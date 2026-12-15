@@ -310,3 +310,27 @@ describe("runSeoCheck — input validation (no fetch)", () => {
     assert.match(result.error ?? "", /competitor URL doesn't look valid/);
   });
 });
+
+describe("non-rendered markup in images and links", () => {
+  const base = "https://example.com/";
+
+  it("collectImages skips <img> inside <template>, comments and <noscript>", () => {
+    const html =
+      `<template><img src="/t.png"></template><!-- <img src="/c.png"> -->` +
+      `<noscript><img src="/n.png"></noscript><img src="/real.png" alt="r">`;
+    assert.deepEqual(
+      collectImages(html, base).map((i) => i.src),
+      ["https://example.com/real.png"],
+    );
+  });
+
+  it("collectLinks skips <a> inside <template> and comments", () => {
+    const html =
+      `<template><a href="/t">t</a></template><!-- <a href="/c">c</a> -->` +
+      `<svg><a href="/s"><text>s</text></a></svg><a href="/real">r</a>`;
+    assert.deepEqual(
+      collectLinks(html, base).map((l) => l.href),
+      ["https://example.com/real"],
+    );
+  });
+});

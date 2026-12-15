@@ -623,3 +623,19 @@ describe("brief analyzer", () => {
     assert.match(result.summary, /Target: [\d,]+\+ words/);
   });
 });
+
+describe("technical analyzer: non-rendered markup", () => {
+  it("does not read the title, meta description or canonical from <template>, <svg> or comments", async (t) => {
+    const page =
+      `<!doctype html><html lang="en"><head>` +
+      `<template><title>Template title</title><meta name="description" content="inert">` +
+      `<link rel="canonical" href="https://example.com/"></template>` +
+      `<!-- <meta name="description" content="old"> -->` +
+      `</head><body><svg><title>Icon label</title></svg><h1>Real</h1></body></html>`;
+    t.after(installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } })));
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Title tag"), "fail");
+    assert.equal(checkStatus(result, "Meta description"), "fail");
+    assert.equal(checkStatus(result, "Canonical URL"), "warn");
+  });
+});

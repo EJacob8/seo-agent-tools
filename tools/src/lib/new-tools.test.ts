@@ -171,6 +171,33 @@ describe("extractTitle / extractMetaDescription", () => {
     assert.equal(extractTitle("<p>no head</p>"), null);
     assert.equal(extractMetaDescription("<p>no head</p>"), null);
   });
+
+  it("ignores a <title> inside an inline SVG, a <template> or a comment", () => {
+    assert.equal(extractTitle(`<svg><title>Icon label</title></svg><h1>Real</h1>`), null);
+    assert.equal(extractTitle(`<template><title>Template title</title></template>`), null);
+    assert.equal(extractTitle(`<!-- <title>Commented</title> --><p>x</p>`), null);
+  });
+
+  it("still finds the document title when an SVG title comes first in the body", () => {
+    assert.equal(extractTitle(`<body><svg><title>Menu</title></svg></body>`), null);
+    assert.equal(
+      extractTitle(`<head><title>Real Page</title></head><body><svg><title>Menu</title></svg></body>`),
+      "Real Page",
+    );
+    // Real <title> after an earlier inert one.
+    assert.equal(extractTitle(`<!-- <title>Old</title> --><title>Real Page</title>`), "Real Page");
+  });
+
+  it("ignores a meta description inside a <template> or a comment", () => {
+    assert.equal(extractMetaDescription(`<template><meta name="description" content="inert"></template>`), null);
+    assert.equal(extractMetaDescription(`<!-- <meta name="description" content="old"> -->`), null);
+    assert.equal(
+      extractMetaDescription(
+        `<template><meta name="description" content="inert"></template><meta name="description" content="real">`,
+      ),
+      "real",
+    );
+  });
 });
 
 describe("estimatePixelWidth", () => {
