@@ -43,6 +43,15 @@ SITEMAP = """<?xml version="1.0" encoding="UTF-8"?>
   <url><loc>https://example.com/about</loc></url>
 </urlset>"""
 
+PREFIXED_CDATA_SITEMAP = """<urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
+<sm:url><sm:loc>https://example.com/a?x=1&amp;y=2</sm:loc></sm:url>
+<url><loc><![CDATA[https://example.com/b]]></loc></url></urlset>"""
+
+SITEMAP_INDEX = """<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap><loc>https://example.com/posts.xml</loc></sitemap>
+  <sitemap><loc>https://example.com/pages.xml</loc></sitemap>
+</sitemapindex>"""
+
 
 def _audit_fixture(llms=(200, LLMS_TXT), llms_full=(200, ""),
                    robots=(200, ROBOTS_ALLOW_ALL),
@@ -307,6 +316,21 @@ class AuditTest(unittest.TestCase):
         r = botview.audit("https://example.com")
         self.assertIn("error", r)
         self.assertEqual(r["site"], "https://example.com")
+
+    def test_sitemap_with_prefixed_and_cdata_locs_is_counted(self):
+        self.stub(_audit_fixture(sitemap=(200, PREFIXED_CDATA_SITEMAP)))
+        r = botview.audit("https://example.com")
+        by_name = {c["check"]: c for c in r["checks"]}
+        self.assertTrue(by_name["Sitemap present"]["ok"])
+        self.assertEqual(by_name["Sitemap present"]["detail"], "2 URLs")
+
+    def test_sitemap_index_is_not_reported_empty(self):
+        self.stub(_audit_fixture(sitemap=(200, SITEMAP_INDEX)))
+        r = botview.audit("https://example.com")
+        by_name = {c["check"]: c for c in r["checks"]}
+        self.assertTrue(by_name["Sitemap present"]["ok"])
+        self.assertEqual(by_name["Sitemap present"]["detail"],
+                         "sitemap index (2 sitemaps)")
 
     def test_bare_page_scores_low(self):
         bare = "<html><head></head><body><p>Text only.</p></body></html>"

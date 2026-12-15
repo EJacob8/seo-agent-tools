@@ -342,9 +342,12 @@ def audit(base):
 
     # sitemap
     s_sm, sm = fetch(base + "/sitemap.xml")
-    n_urls = len(re.findall(r"<loc>", sm)) if s_sm == 200 else 0
+    sm_pages, sm_children = parse_sitemap(sm) if s_sm == 200 else ([], [])
+    n_urls = len(sm_pages)
     if n_urls:
         sm_detail = f"{n_urls} URLs"
+    elif sm_children:
+        sm_detail = f"sitemap index ({len(sm_children)} sitemaps)"
     elif s_sm != 200:
         # A failed fetch is not the same as an empty sitemap: say so, so a
         # transient error is not misread as a missing sitemap (and --json
@@ -353,7 +356,7 @@ def audit(base):
                      else "fetch failed")
     else:
         sm_detail = "empty"
-    add("Sitemap present", s_sm == 200 and n_urls > 0, sm_detail, 8)
+    add("Sitemap present", bool(sm_pages or sm_children), sm_detail, 8)
 
     score = sum(c["points"] for c in checks)
     max_score = sum(c["max"] for c in checks)
@@ -399,7 +402,10 @@ def generate(base):
         base = "https://" + base
     base = base.rstrip("/")
     _, sm = fetch(base + "/sitemap.xml")
-    urls = re.findall(r"<loc>([^<]+)</loc>", sm)[:60]
+    pages, children = parse_sitemap(sm)
+    # A sitemap index lists child sitemaps, not pages; following them is
+    # #69. Until then, list the child sitemaps as before.
+    urls = (pages or children)[:60]
     if not urls:
         print("No sitemap found — cannot generate. Add a sitemap first.")
         return
