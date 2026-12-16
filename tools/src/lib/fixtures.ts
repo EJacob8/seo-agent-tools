@@ -190,6 +190,8 @@ export interface StubRoute {
   status: number;
   /** Text, or raw bytes such as a gzipped sitemap. */
   body: string | Uint8Array<ArrayBuffer>;
+  /** Response headers. A stubbed body has no Content-Length unless set here. */
+  headers?: Record<string, string>;
 }
 
 /**
@@ -202,7 +204,7 @@ export function installFetchStub(routes: Record<string, StubRoute>): () => void 
     const url = String(input instanceof Request ? input.url : input);
     const route = routes[url];
     if (!route) return new Response("Not found", { status: 404 });
-    return new Response(route.body, { status: route.status });
+    return new Response(route.body, { status: route.status, headers: route.headers });
   }) as typeof fetch;
   return () => {
     globalThis.fetch = original;

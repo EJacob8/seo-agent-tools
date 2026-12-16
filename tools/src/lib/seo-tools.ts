@@ -250,6 +250,18 @@ interface FetchResult {
   finalUrl: string;
   ms: number;
   redirects: number;
+  /** With `measureOnly`, the body bytes read off the wire (see fetchSafe). */
+  bytes?: number;
+}
+
+interface FetchSafeOptions {
+  /**
+   * Count the body's bytes instead of decoding it, stopping once more than
+   * `maxBody` bytes have arrived; `body` is left empty. A response that
+   * declares a positive Content-Length is not read at all. Used to weigh
+   * image files without keeping them (#203).
+   */
+  measureOnly?: boolean;
 }
 
 /** True when `bytes` start with the gzip magic number (1f 8b). */
@@ -283,7 +295,7 @@ async function gunzipText(data: Uint8Array, maxChars: number): Promise<string> {
  * its magic bytes rather than the URL) is decompressed before it is returned.
  * HTTP `Content-Encoding: gzip` is already undone by `fetch` itself.
  */
-export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<FetchResult> {
+export async function fetchSafe(input: string, maxBody = MAX_BODY, opts: FetchSafeOptions = {}): Promise<FetchResult> {
   let current = input;
   let redirects = 0;
   const start = Date.now();
@@ -318,6 +330,28 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<Fetc
         redirects++;
         continue;
       }
+    }
+    if (opts.measureOnly) {
+      let bytes = 0;
+      try {
+        if (res.body && !(Number(res.headers.get("content-length")) > 0)) {
+          const reader = res.body.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes += value.length;
+            if (bytes > maxBody) {
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+          }
+        } else {
+          await res.body?.cancel().catch(() => undefined);
+        }
+      } catch {
+        // keep the count so far
+      }
+      return { status: res.status, headers: res.headers, body: "", bytes, finalUrl: current, ms: Date.now() - start, redirects };
     }
     let body = "";
     try {
@@ -363,9 +397,13 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<Fetc
 }
 
 /** fetchSafe that never throws — returns null on any failure. */
-async function fetchSafeOrNull(input: string, maxBody = MAX_BODY): Promise<FetchResult | null> {
+async function fetchSafeOrNull(
+  input: string,
+  maxBody = MAX_BODY,
+  opts: FetchSafeOptions = {},
+): Promise<FetchResult | null> {
   try {
-    return await fetchSafe(input, maxBody);
+    return await fetchSafe(input, maxBody, opts);
   } catch {
     return null;
   }
@@ -1637,6 +1675,9 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
 
 /* ---------------- 8. Image SEO ---------------- */
 
+/** An image over this many bytes fails the weight check (warn past 200 KB). */
+const IMAGE_WEIGHT_FAIL_BYTES = 500_000;
+
 async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolResult> {
   const images = collectImages(page.body, page.finalUrl);
   const checks: WCheck[] = [];
@@ -1685,12 +1726,19 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
   // Fetch the actual files (competitor study, 2026-11-30): the audit
   // used to trust the markup alone, so a 404 image or a 2 MB hero
   // scored exactly like a healthy one. Up to 12 unique http(s) srcs.
+  // A file served without Content-Length (chunked, most CDNs and image
+  // proxies) is weighed by counting its bytes, up to just past the 500 KB
+  // fail line, without keeping them: the old 1 KB text read made every such
+  // image look 1 KB, so the weight check never fired on it (#203).
   const uniqueSrcs = [...new Set(images.map((i) => i.src))]
     .filter((s) => s.length > 0 && s !== page.finalUrl && /^https?:\/\//i.test(s))
     .slice(0, 12);
   if (uniqueSrcs.length > 0) {
     const fetched = await Promise.all(
-      uniqueSrcs.map(async (src) => ({ src, res: await fetchSafeOrNull(src, 1024) })),
+      uniqueSrcs.map(async (src) => ({
+        src,
+        res: await fetchSafeOrNull(src, IMAGE_WEIGHT_FAIL_BYTES, { measureOnly: true }),
+      })),
     );
     const broken = fetched.filter((f) => !f.res || f.res.status >= 400);
     checks.push(
@@ -1705,18 +1753,21 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
     );
     const sized = fetched
       .filter((f) => f.res && f.res.status < 400)
-      .map((f) => ({
-        src: f.src,
-        size: Number(f.res!.headers.get("content-length")) || Buffer.byteLength(f.res!.body),
-      }));
+      .map((f) => {
+        const declared = Number(f.res!.headers.get("content-length"));
+        const bytes = f.res!.bytes ?? 0;
+        // Reading stopped past the fail line, so the file is at least this big.
+        return { src: f.src, size: declared || bytes, capped: !declared && bytes > IMAGE_WEIGHT_FAIL_BYTES };
+      });
+    const kb = (s: { size: number; capped: boolean }) => `${Math.round(s.size / 1024)}${s.capped ? "+" : ""} KB`;
     const oversized = sized.filter((s) => s.size > 200_000);
     checks.push(
       mk(
         "Image file weight",
-        oversized.length === 0 ? "pass" : oversized.some((s) => s.size > 500_000) ? "fail" : "warn",
+        oversized.length === 0 ? "pass" : oversized.some((s) => s.size > IMAGE_WEIGHT_FAIL_BYTES) ? "fail" : "warn",
         oversized.length === 0
           ? `No sampled image exceeds 200 KB${sized.length ? ` (largest: ${Math.round(Math.max(...sized.map((s) => s.size)) / 1024)} KB)` : ""}.`
-          : `${oversized.length} sampled image(s) exceed 200 KB: ${oversized.slice(0, 3).map((s) => `${Math.round(s.size / 1024)} KB`).join(", ")} — oversized images are the top page-weight cause on most sites.`,
+          : `${oversized.length} sampled image(s) exceed 200 KB: ${oversized.slice(0, 3).map(kb).join(", ")} — oversized images are the top page-weight cause on most sites.`,
         2,
       ),
     );
