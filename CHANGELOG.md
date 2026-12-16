@@ -70,6 +70,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial project README (2026-11-26).
 
 ### Fixed
+- The Images check now weighs image files served without a `Content-Length` header (chunked responses, most CDNs and image proxies) by counting their bytes, up to just past the 500 KB fail line and without keeping them. It read 1 KB of each file as text and took that as the size, so every such image looked 1 KB and a page whose only image was 600 KB scored 100. Files that send `Content-Length` are scored as before (#203) (2026-12-16).
+- The Schema, Local SEO and Competitor checks no longer count JSON-LD inside HTML comments or `<template>` elements, and the Schema check's microdata count no longer counts `itemtype` there: a page whose only structured data was commented out was told "Found 2 schema types" and scored 77. `readJsonLd` and the microdata count now drop comments and templates but keep real `<script>` blocks (#202) (2026-12-16).
+- BotView's robots.txt check now reads `Disallow: /*`, `Disallow: /$` and `Disallow: *` as blocking an AI crawler, as the web checker's `robotsBlocks` already did (RFC 9309 section 2.2.3): a site keeping GPTBot out with `/*` was reported as allowing every AI crawler and given the 12 "AI crawlers not blocked" points. The rule that blocks the root is now picked the same way (longest match wins, Allow wins a tie), path-only rules still don't count, and a UTF-8 BOM no longer drops the first group (#204) (2026-12-16).
+- BotView no longer crashes on valueless attributes (`<meta name>`, `<link rel>`): `HTMLParser` reports them as `None`, and the `.lower()` checks on them raised `AttributeError`, killing the whole audit; a valueless `content`/`href` also left the meta description/canonical as `None` instead of `""` (2026-12-15).
+- The TypeScript checkers no longer read the title, meta description, canonical, images, links or H1/H2 headings from markup that never renders: HTML comments, `<script>`, `<style>`, `<noscript>`, `<template>` and inline `<svg>` (an icon's `<title>` was reported as the document title, and template or commented-out `<img>`/`<a>` tags inflated the image and internal-link counts). `getTitle`, `getMeta`, `getCanonical`, `collectImages`, `countLinks`, `collectLinks`, `extractTitle`, `extractMetaDescription` and the remaining H1/H2 counts now strip the same blocks as the headings check (#189) (2026-12-15).
+- BotView's audit and generate modes now read sitemap entries through the shared `parse_sitemap` helper (#192, fixes #191), so sitemap-index child sitemaps are told apart from page URLs and namespace-prefixed, CDATA-wrapped and XML-escaped `<loc>` values are read the same way as in the overview crawl (2026-12-15).
+- BotView no longer treats an inline SVG's `<title>` (the graphic's accessible name) as the document title — a page with no `<title>` but an icon gained the Title tag points, and icon names were appended to real titles (`Real Page TitleMenu`) — and inert `<template>` content no longer supplies the title, H1, links, structured data or readable text the audit scores (2026-12-14).
+- Word counts in the On-Page, AI Readiness, Local SEO, Competitor and Content Brief checks no longer include inert `<template>` content or SVG `<text>` labels; `visibleText()` now strips the same non-rendered blocks as the headings check (#182) (2026-12-14).
+- The Schema, Local SEO and Competitor checks now recognise JSON-LD script blocks whose `type` has MIME parameters, surrounding whitespace, other letter case or no quotes (`application/ld+json; charset=utf-8`, `type=application/ld+json`), matching BotView; such pages were reported as having no structured data (#181) (2026-12-14).
+- Gzipped sitemaps (`sitemap.xml.gz`, declared in robots.txt or listed in a sitemap index) are now decompressed before their `<loc>` entries are read, in the Sitemap checker and in BotView's sitemap collection; they used to be decoded as text and report 0 URLs. Detection uses the gzip magic bytes, and a corrupt file reports no URLs instead of failing (#183) (2026-12-14).
+- BotView now parses robots.txt into user-agent groups (RFC 9309): a later group's `Disallow: /` no longer blocks agents from earlier groups, and a bot with its own group (e.g. `Allow: /`) is no longer overridden by a wildcard `Disallow: /` (2026-12-13).
+- BotView now recognises JSON-LD script blocks whose `type` differs only in case, surrounding whitespace, or MIME parameters (`Application/LD+JSON`, `application/ld+json; charset=utf-8`); previously only an exact `application/ld+json` was detected and such pages wrongly lost the 10-point Structured data check (2026-12-13).
+- Headings inside comments and non-rendered HTML blocks are now ignored by the structure and on-page checks (#169) (2026-12-12).
+- Commas inside `srcset` candidate URLs are now preserved, so CDN transform and data-URI URLs are no longer split (#170) (2026-12-12).
+- Technical checker now resolves relative canonical hrefs before checking the target (#163) (2026-12-12).
+- Local SEO and Competitor checks now detect array-form JSON-LD types (#162) (2026-12-11).
+- Skill-format validator no longer counts `##` headings inside fenced code blocks as document structure, so required sections that only appear in an embedded example template no longer pass validation (2026-12-12).
+- Image checker now reads `srcset` and `<picture>`/`<source>`: a WebP/AVIF source counts as modern format, a srcset-only `<img>` is sampled by its largest candidate instead of the page URL, and an empty `src` no longer resolves to the page itself (2026-12-11).
+- BotView now recognises canonical links whose `rel` is a multi-value token list (`rel="alternate canonical"`) or capitalised (`rel="Canonical"`); previously only an exact `rel="canonical"` was detected and such pages wrongly lost the 6-point Canonical URL check (2026-12-09).
 - Sample audit report checker count corrected from 13 to 18 (#140) (2026-12-09).
 - Skills docs no longer claim 13 checker tools; the suite has 18 analyzers (#138, fixes #136) (2026-12-08).
 - ai-visibility skill now lists the 10 current AI crawlers; retired Claude-Web dropped (#137, fixes #135) (2026-12-08).
@@ -105,6 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fixed (#23) (2026-11-30).
 
 ### Changed
+- The schema-gaps skill now ignores commented-out and `<template>` JSON-LD blocks, handles `@graph` types, and covers required fields for unlisted types (#99) (2026-12-13).
 - The content-clusters skill is now a full step-by-step workflow (#50, fixes #17) (2026-11-30).
 - The local-seo skill is now a full step-by-step workflow (#37, fixes #16) (2026-11-30).
 - The schema-gaps skill is now a full step-by-step workflow (#55, fixes #15) (2026-11-30).
@@ -117,4 +137,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and Meta-ExternalAgent (#27) (2026-11-30). Claude-Web was retired by
   Anthropic and is not in the list (see Added above).
 
-[Unreleased]: https://github.com/rootsiemen/seo-agent-tools/commits/main
+[Unreleased]: https://github.com/loophalt/seo-agent-tools/commits/main

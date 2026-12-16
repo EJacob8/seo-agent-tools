@@ -1,6 +1,6 @@
 # SEO Agent Tools
 
-[![CI](https://github.com/rootsiemen/seo-agent-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/rootsiemen/seo-agent-tools/actions/workflows/ci.yml)
+[![CI](https://github.com/loophalt/seo-agent-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/loophalt/seo-agent-tools/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **19 checker tools + 10 agent skills + BotView** — the open-source toolkit behind [frinjo.me/seo](https://frinjo.me/seo).
@@ -14,7 +14,7 @@ that run — no guessed metrics, no invented figures.
 **Try the tools live:** [frinjo.me/seo](https://frinjo.me/seo) — paste a URL,
 get a report. No sign-up.
 
-**Docs site:** [rootsiemen.github.io/seo-agent-tools](https://rootsiemen.github.io/seo-agent-tools/) — the 19 tools, the 10 skills and BotView on one page.
+**Docs site:** [loophalt.github.io/seo-agent-tools](https://loophalt.github.io/seo-agent-tools/) — the 19 tools, the 10 skills and BotView on one page.
 
 > This repo is the merged home of the former **seo-agent-kit** (skills +
 > BotView), consolidated here on 2026-11-30 so everything lives in one place.
@@ -43,7 +43,7 @@ See [CHANGELOG.md](./CHANGELOG.md) for the release history.
 | 16 | Readability Checker | Flesch reading ease, grade level and sentence length over the page's visible text | [Open](https://frinjo.me/readability-checker) |
 | 17 | SERP Preview Checker | Title/description pixel width and truncation risk, with the snippet as Google shows it | [Open](https://frinjo.me/serp-preview-checker) |
 | 18 | Security Headers Checker | HSTS, CSP, clickjacking, MIME-sniffing, referrer and permissions headers, scored | [Open](https://frinjo.me/security-headers-checker) |
-| 19 | Hreflang Checker | Hreflang alternates, x-default, language-code validity, duplicates and self-reference for multilingual sites | In this repo — live page pending |
+| 19 | Hreflang Checker | Hreflang alternates, x-default, language-code validity, duplicates and self-reference for multilingual sites | [Open](https://frinjo.me/hreflang-checker) |
 
 ## How the agent suite works
 
@@ -126,14 +126,17 @@ python3 tools/botview.py overview https://example.com
 ## Development
 
 The tools live in `tools/` and are developed standalone — install, typecheck
-and test from that directory:
+and test from the repo root:
 
 ```bash
-cd tools
-npm install
+npm install         # installs the tools/ dependencies (the root package.json
+                    # delegates into tools/, where the Next.js package lives)
 npm run typecheck   # tsc --noEmit
 npm test            # compiles src/lib + tests, runs them with node:test
 ```
+
+Prefer working inside `tools/` directly? `cd tools` and the same three
+commands work there.
 
 `tools/package.json` pins Next.js + React (the versions the code's App Router
 usage needs) and `tools/tsconfig.json` wires up the `@/*` path alias the
@@ -165,7 +168,7 @@ in `.github/`.
   findings format — score breakdown, findings by severity, phased action
   plan — before running anything.
 - [`docs/index.html`](docs/index.html) — the GitHub Pages site,
-  [rootsiemen.github.io/seo-agent-tools](https://rootsiemen.github.io/seo-agent-tools/),
+  [loophalt.github.io/seo-agent-tools](https://loophalt.github.io/seo-agent-tools/),
   with the 19 tools, the 10 skills and BotView on one page.
 
 ## Source code
@@ -212,8 +215,10 @@ tools/
     │       readability-checker/        serp-preview-checker/
     │       security-headers-checker/
     └── components/
-        └── SeoToolRunner.tsx       — the shared client component: URL form,
-                                      run state, and the scored results list
+        ├── SeoToolRunner.tsx       — the shared client component: URL form,
+        │                             run state, and the scored results list
+        ├── SeoToolPage.tsx         — the page shell every tool page renders
+        └── ui.tsx                  — the button primitives the pages import
 ```
 
 How a check runs end to end: a tool page renders `SeoToolRunner` with its tool

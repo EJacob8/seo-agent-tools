@@ -25,25 +25,157 @@ Fetch the live homepage and one URL per template, and extract the JSON-LD blocks
 ```bash
 curl -s --http2 https://example.com/ > /tmp/page.html
 python3 - <<'EOF'
-import json, re
+import json
+from html.parser import HTMLParser
+
+class JsonLdExtractor(HTMLParser):
+    """Collects only real <script type="application/ld+json"> elements.
+    HTMLParser reports <!-- ... --> as comments, so a JSON-LD block
+    commented out in the markup never reaches handle_starttag.
+    Scripts inside <template> are inert, so they are skipped too.
+    A valueless type attribute yields None, and a tag may repeat the
+    attribute — HTML keeps the first value, so take it (or "")."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.blocks, self._buf, self._in_ld = [], None, False
+        self._template = 0
+    def handle_starttag(self, tag, attrs):
+        if tag == "template":
+            self._template += 1
+        if self._template:
+            return
+        if tag == "script":
+            type_val = next((v for k, v in attrs if k == "type"), None)
+            if (type_val or "").strip().lower() == "application/ld+json":
+                self._in_ld, self._buf = True, []
+    def handle_data(self, data):
+        if self._in_ld:
+            self._buf.append(data)
+    def handle_endtag(self, tag):
+        if tag == "template":
+            self._template = max(0, self._template - 1)
+        if tag == "script" and self._in_ld:
+            self.blocks.append("".join(self._buf)); self._in_ld, self._buf = False, None
+
+def _context_terms(ctx):
+    """Yield (term, definition) pairs from a @context value: a dict, or a
+    list mixing dicts and remote URLs (string entries yield nothing)."""
+    if isinstance(ctx, dict):
+        yield from ctx.items()
+    elif isinstance(ctx, list):
+        for item in ctx:
+            yield from _context_terms(item)
+
+def _is_remote_context(ctx):
+    """True when a @context value names a remote document the script
+    cannot resolve. The standard https://schema.org context is a known
+    document that defines no @type aliases, so it never counts."""
+    if isinstance(ctx, str):
+        return ctx.rstrip("/") not in ("https://schema.org", "http://schema.org")
+    if isinstance(ctx, list):
+        return any(isinstance(c, str) and
+                   c.rstrip("/") not in ("https://schema.org", "http://schema.org")
+                   for c in ctx)
+    return False
+
+def collect_types(node, out, bad=None, notes=None, _json_keys=()):
+    """Walk a parsed block recursively: @graph arrays, nested nodes
+    (mainEntity, author, ...) and array-valued @type included.
+    Only node types count: @context term definitions are skipped, a
+    value object's @type (a datatype coercion, not a node) is skipped,
+    and non-string @type members are reported in `bad` instead of
+    counting as coverage.
+    A @context term defined as "@type" (or {"@id": "@type"}) is a
+    keyword alias: the node's type under that term's name counts.
+    A @context the script cannot resolve (a remote URL other than the
+    standard https://schema.org context, which defines no aliases) may
+    hide such an alias, so a block with an unresolved context is
+    reported in `notes` for manual review: with no type found it is
+    never a plain NONE (an empty "@type": [] counts as no type found),
+    and types found alongside it are unverified until the check — the
+    remote context could coerce the property holding them to "@json",
+    making them JSON data rather than nodes.
+    JSON literals are not nodes: the contents of an explicit
+    {"@type": "@json", "@value": {...}} object, and of a property a
+    @context term coerces to "@json", are never walked. Coercions are
+    inherited down the tree, but a local @context redefines them: a
+    term redefined to anything other than {"@type": "@json"} — or
+    removed with a null definition — stops being a JSON coercion below
+    that node, and "@context": null resets all inherited coercions."""
+    if isinstance(node, list):
+        for item in node: collect_types(item, out, bad, notes, _json_keys)
+    elif isinstance(node, dict):
+        ctx = node.get("@context")
+        aliases, json_keys = set(), set(_json_keys)
+        unresolved = _is_remote_context(ctx)
+        if "@context" in node and ctx is None:
+            # A null context resets the active context: no inherited
+            # coercion applies below this node.
+            json_keys = set()
+        for term, defn in _context_terms(ctx):
+            if defn == "@type" or (isinstance(defn, dict) and defn.get("@id") == "@type"):
+                aliases.add(term)
+            if isinstance(defn, dict) and defn.get("@type") == "@json":
+                json_keys.add(term)
+            else:
+                # A local redefinition replaces the inherited one: a term
+                # defined as anything other than {"@type": "@json"} —
+                # including a null definition, which removes the term —
+                # is no longer a JSON coercion below this node.
+                json_keys.discard(term)
+        t = node.get("@type")
+        if t is None:
+            for term in aliases:
+                if term in node:
+                    t = node[term]
+                    break
+        if "@value" not in node:
+            if isinstance(t, list):
+                for m in t:
+                    if isinstance(m, str): out.append(m)
+                    elif bad is not None: bad.append(m)
+            elif isinstance(t, str):
+                out.append(t)
+            elif t is not None and bad is not None:
+                bad.append(t)
+        if (t is None or t == []) and unresolved and notes is not None:
+            # An empty "@type": [] declares no type, same as a missing
+            # @type — the unresolved context may still hide an alias.
+            notes.append(f"unresolved @context {ctx!r} — possible @type alias, check manually")
+        for k, v in node.items():
+            if k == "@context" or k in json_keys:
+                continue
+            if k == "@value" and t == "@json":
+                continue
+            collect_types(v, out, bad, notes, json_keys)
+
 html = open('/tmp/page.html').read()
-blocks = re.findall(r'<script[^>]*type\s*=\s*["\']application/ld\+json["\'][^>]*>([\s\S]*?)</script>', html, re.I)
-print(f"{len(blocks)} JSON-LD block(s)")
-for i, raw in enumerate(blocks, 1):
+ext = JsonLdExtractor(); ext.feed(html)
+print(f"{len(ext.blocks)} JSON-LD block(s)")
+for i, raw in enumerate(ext.blocks, 1):
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as e:
         print(f"block {i}: INVALID JSON ({e})"); continue
-    nodes = data if isinstance(data, list) else [data]
-    types = []
-    for n in nodes:
-        t = n.get('@type') if isinstance(n, dict) else None
-        types += t if isinstance(t, list) else ([t] if isinstance(t, str) else [])
-    print(f"block {i}: types={types or 'NONE — block declares no @type'}")
+    types, bad, notes = [], [], []
+    collect_types(data, types, bad, notes)
+    if bad:
+        print(f"block {i}: INVALID @type value(s): {bad}")
+    if not types and notes:
+        # Unresolved context: the type is unknown until the manual check,
+        # so report CHECK on its own — a NONE here would contradict it.
+        print(f"block {i}: CHECK — " + "; ".join(dict.fromkeys(notes)))
+    elif notes:
+        # Types were found, but the unresolved context may coerce the
+        # property holding them to @json (JSON data, not a node) — report
+        # them as unverified, not confirmed coverage.
+        print(f"block {i}: types={types} — CHECK (types unverified) — " + "; ".join(dict.fromkeys(notes)))
+    else:
+        print(f"block {i}: types={types or 'NONE — no node in this block declares an @type'}")
 EOF
 ```
 
-Do not use `grep` for this: it misses `"@type": ["Product", "Thing"]` (array-valued types) and counts matching type strings instead of blocks, so a valid type can look absent and the block count comes out wrong. The parser above reports the block count and every `@type` value, string or array, per block.
+Do not use `grep` — or a regex over the raw HTML — for this: a regex misses `"@type": ["Product", "Thing"]` (array-valued types), counts matching type strings instead of blocks, and counts JSON-LD inside HTML comments (`<!-- ... -->`) as live markup, so a valid type can look absent, the block count comes out wrong, and a commented-out block can hide a real gap. The parser above extracts only real `<script type="application/ld+json">` elements, reports the block count, and collects every node `@type` value — string or array, top-level, inside `@graph`, or nested — per block. It skips `@context` term definitions and value-object `@type`s (neither is a node type) and flags non-string `@type` members as invalid instead of counting them as coverage. It also resolves `@type` keyword aliases defined in `@context` (a term defined as `"@type"` names the type under another key), never walks JSON-literal contents (an explicit `"@type": "@json"` value, or a property coerced to `@json` by its `@context` term — a nested `@context` that redefines the term, or resets the context with `null`, lifts the coercion below that node), and reports a typeless block with an unresolvable (remote) `@context` as a manual check instead of a plain NONE — a hidden alias could be the type. A block whose types sit under an unresolvable `@context` is reported the same way, with its types marked unverified until that check settles it: the remote context could coerce the property holding them to `@json`, so a recorded type may be JSON data rather than a node. An empty `"@type": []` counts as no type found for this check. The standard `https://schema.org` context defines no aliases, so it never triggers a manual check. (The repo's own schema checker, `analyzeSchema` in `tools/src/lib/seo-tools.ts`, walks parsed blocks the same recursive way — but it still extracts blocks with a regex, so it shares the commented-script blind spot, and its walk likewise descends into `@context`, so a term coercion such as `"@type": "@id"` can appear in its type list; treat its block count and type list as a cross-check, not the inventory.)
 
 Repeat the fetch for every URL in the inventory, and record the raw block count per URL, not just the type names: a page can carry three blocks and still miss the type it needs, and a page can carry zero blocks while its template sibling carries five.
 
@@ -54,7 +186,7 @@ Also note schema.org microdata (`itemscope` / `itemtype`) where it exists — th
 Checklist:
 - [ ] Every URL in the inventory fetched live with `curl --http2`; status code recorded (a non-200 is a finding for the [technical-audit skill](../technical-audit/SKILL.md), not a schema result — do not record schema for a page that did not load).
 - [ ] Per URL: number of `application/ld+json` blocks, each block's `@type` values, and whether a top-level `@context` is declared.
-- [ ] Every block declares an `@type`: a block with no `@type` is a defect — the schema checker only warns when a page has no typed node at all, so a typeless block sitting next to a typed one is not flagged by the tool.
+- [ ] Every block declares at least one typed node: check the nodes, not the wrapper — a block whose only top-level content is `@context` + `@graph` is valid when every node inside `@graph` declares its own `@type` (that is the one-block shape Step 5 prescribes for a page needing two types); a block with no typed node anywhere is a defect, unless its `@context` is a remote URL the script cannot resolve (other than the standard `https://schema.org` context, which defines no aliases) — then it is a manual check for a hidden `@type` alias, not a defect, until that question is settled. A block whose types were found under an unresolvable `@context` is a manual check too — the types are unverified (a remote coercion could make them JSON data, not nodes) until settled. The schema checker only warns when a page has no typed node at all, so a typeless block sitting next to a typed one is not flagged by the tool.
 - [ ] Microdata noted where present, or recorded as absent.
 - [ ] Duplicated blocks flagged: the same type emitted twice by layout + page is a defect, not coverage (Schema Markup Agent, `agents/SKILL.md` §3).
 
@@ -89,7 +221,7 @@ Evidence to record: the gap table (template URL, expected type, what is actually
 
 A type that is present but missing its required fields is barely better than absent: the repo's own schema checker tests every detected type against this table (`tools/src/lib/seo-tools.ts`, `REQUIRED_FIELDS`), and Google's Rich Results Test does the same.
 
-Know the checker's limits before you trust a pass. `analyzeSchema` checks only the **first node** of each type, so a second `Article` missing `headline` passes unseen; and it skips types absent from `REQUIRED_FIELDS` entirely (`Attorney`, `ItemList`, …), so those types are never field-checked by the tool. Check **every node** of each type, not just the first, and for any expected type missing from the table, check its required fields by hand against schema.org and record the manual check — a type the checker never looked at is not a pass. Google's Rich Results Test is narrower still: it only validates types Google supports as rich results, so it does not replace this table for types it does not support.
+Know the checker's limits before you trust a pass. `analyzeSchema` checks only the **first node** of each type, so a second `Article` missing `headline` passes unseen; and it skips types absent from `REQUIRED_FIELDS` entirely (`Attorney`, `ItemList`, …), so those types are never field-checked by the tool. Check **every node** of each type, not just the first, and for any expected type missing from the table, check its required fields by hand — but not against schema.org: schema.org defines no mandatory properties, so there is nothing to look up there. Use the applicable consumer's requirements instead: for a type Google supports as a rich result (`Product`, `FAQPage`, `Recipe`, `Event`, …), the required properties in Google Search Central's documentation for that rich-result type (for an `ItemList` carousel, `itemListElement` with `ListItem` items); for a type no consumer requires fields for, record explicitly that no required-field check applies and why — but check parent-type requirements first: `Attorney` is a `LocalBusiness` subtype, so Google's Local Business rich-result requirements (`name` and `address`) apply to it — never invent a requirement, and never record "no check applies" while a parent type's requirements are still unmet. Either way, record the manual check — a type the checker never looked at is not a pass. Google's Rich Results Test is narrower still: it only validates types Google supports as rich results, so it does not replace this table for types it does not support.
 
 | Type | Required field(s) |
 |---|---|
@@ -108,7 +240,7 @@ Beyond the table, the Schema Markup Agent (`agents/SKILL.md` §3) checks two thi
 Checklist:
 - [ ] Every detected type tested against the table above; missing fields listed per type and URL.
 - [ ] Every node of each type checked, not just the first — a later node missing a required field is a failure, not a pass.
-- [ ] Types absent from `REQUIRED_FIELDS` field-checked by hand and the manual check recorded — never recorded as a checker pass.
+- [ ] Types absent from `REQUIRED_FIELDS` field-checked by hand against the applicable consumer requirements (Google Search Central for rich-result types, including parent-type requirements — `LocalBusiness` for `Attorney`; explicitly recorded as "no required-field check applies" where neither the type nor any parent type has applicable requirements) and the manual check recorded — never recorded as a checker pass.
 - [ ] `Article` / `BlogPosting` checked for date + author as well as `headline`.
 - [ ] `FAQPage` checked for `acceptedAnswer` text on every `mainEntity` entry.
 - [ ] Local pages checked for `address`, `phone`, and `openingHours` where publicly true, not just `name`.
@@ -162,7 +294,7 @@ A minimal `FAQPage` block, for a page whose Q&A section is real and visible:
 Every `acceptedAnswer` carries the answer text as it appears on the page — a question without its answer fails the Step 3 check and buys nothing.
 
 Checklist:
-- [ ] One block per page/template, holding every type that page needs, each with `@context`, `@type`, and every required field from Step 3 filled from visible page content.
+- [ ] One block per page/template, holding every type that page needs, each type with its own `@type` and every required field from Step 3 filled from visible page content (a `@graph` block carries the `@type` on its nodes, not on the wrapper).
 - [ ] Live template re-fetched immediately before writing — the fix applies to the template as it is now, not as the inventory saw it.
 - [ ] `@id` used for `Organization` / `WebSite` and referenced consistently from inner pages.
 - [ ] The block is scoped to its template: a fix that only works on one URL says which URL, and a template fix says which template.
@@ -251,7 +383,7 @@ Severity scale (see [README.md](../../README.md#how-the-agent-suite-works)): **C
 - **One invalid block poisoning the page.** Google silently ignores malformed JSON-LD. A page with three blocks where one fails to parse does not have "mostly working" schema — validate every block, not just the new one.
 - **FAQPage for hidden FAQs, AggregateRating without reviews.** The honesty rules (Step 4) exist because a false claim costs trust; a missing type only costs a rich result.
 - **BreadcrumbList that disagrees with the page.** If the visible breadcrumb trail and the schema list different parents, the schema is wrong even though it validates.
-- **`@graph` without `@context`, or a block with no `@type`.** A block that parses but declares no type is not schema — and the checker will not catch it for you: its "Schema types found" check passes as long as *any* typed node exists on the page, so a typeless block sitting next to a typed one goes unflagged. Catch typeless blocks with the per-block check in Step 1 (every block must declare an `@type`).
+- **`@graph` without `@context`, or a block with no typed node.** A `@graph` wrapper needs no `@type` of its own — each node inside it declares one — but a block that parses and declares no type anywhere is not schema. The checker will not catch it for you: its "Schema types found" check passes as long as *any* typed node exists on the page, so a typeless block sitting next to a typed one goes unflagged. Catch typeless blocks with the per-block check in Step 1 (every block must contain at least one typed node).
 - **A gap table built across a deploy.** If the site deployed mid-run, the inventory mixes two live states — restart and re-fetch every URL (Step 1).
 - **Grading a missing type as Critical.** It does not block indexing. Grade it High at most, with the reason — inflated severity is how a gap table stops being believed.
 - **A gap table without a date.** Schema regressions are silent. Without the run date, nobody can tell a fixed gap from a gap that was never re-checked.

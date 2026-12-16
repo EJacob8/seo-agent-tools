@@ -95,6 +95,30 @@ export const SITEMAP_XML = `<?xml version="1.0" encoding="UTF-8"?>
 </urlset>
 `;
 
+/** Same two URLs, but with namespace-prefixed tags (<sm:loc>). */
+export const SITEMAP_NS_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sm:url><sm:loc>https://example.com/</sm:loc><sm:lastmod>2026-11-01</sm:lastmod></sm:url>
+  <sm:url><sm:loc>https://example.com/about</sm:loc><sm:lastmod>2026-11-02</sm:lastmod></sm:url>
+</sm:urlset>
+`;
+
+/** Same two URLs, but wrapped in CDATA sections. */
+export const SITEMAP_CDATA_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc><![CDATA[https://example.com/]]></loc><lastmod>2026-11-01</lastmod></url>
+  <url><loc><![CDATA[https://example.com/about]]></loc><lastmod>2026-11-02</lastmod></url>
+</urlset>
+`;
+
+/** Same two URLs, but the first one XML-escapes its query string (&amp;). */
+export const SITEMAP_ESCAPED_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://example.com/?a=1&amp;b=2</loc><lastmod>2026-11-01</lastmod></url>
+  <url><loc>https://example.com/about</loc><lastmod>2026-11-02</lastmod></url>
+</urlset>
+`;
+
 export const LLMS_TXT = `# Example llms.txt
 ## Docs
 - [Guide](https://example.com/guide)
@@ -164,7 +188,10 @@ export const COMPETITOR_HTML = `<!doctype html>
 
 export interface StubRoute {
   status: number;
-  body: string;
+  /** Text, or raw bytes such as a gzipped sitemap. */
+  body: string | Uint8Array<ArrayBuffer>;
+  /** Response headers. A stubbed body has no Content-Length unless set here. */
+  headers?: Record<string, string>;
 }
 
 /**
@@ -177,7 +204,7 @@ export function installFetchStub(routes: Record<string, StubRoute>): () => void 
     const url = String(input instanceof Request ? input.url : input);
     const route = routes[url];
     if (!route) return new Response("Not found", { status: 404 });
-    return new Response(route.body, { status: route.status });
+    return new Response(route.body, { status: route.status, headers: route.headers });
   }) as typeof fetch;
   return () => {
     globalThis.fetch = original;
