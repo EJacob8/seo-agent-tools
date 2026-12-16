@@ -44,7 +44,7 @@ If the file is missing, or the live file is a bare-path list, generate a draft f
 python3 tools/botview.py generate https://example.com
 ```
 
-What this actually produces: the page title as H1, the meta description as the blockquote, then a single `## Pages` section with up to 60 URLs from `/sitemap.xml`, each as `- [url](url)`. It prints to stdout — it does not write a file. If there is no sitemap it prints "No sitemap found — cannot generate. Add a sitemap first." and stops; add the sitemap first, then come back.
+What this actually produces: the page title as H1, the meta description as the blockquote, then a single `## Pages` section with up to 60 URLs from `/sitemap.xml` (sitemap indexes are followed, so the list holds real pages, not child sitemap files), each as `- [url](url)`. It prints to stdout — it does not write a file. If there is no sitemap it prints "No sitemap found — cannot generate. Add a sitemap first." and stops; add the sitemap first, then come back.
 
 **The draft is not the file.** It has three gaps you must close by hand in the steps below: the link text is the URL itself (no human label), there are no sections (one flat list), and there is no key-facts section and no sitemap link. Shipping the draft as-is is the same failure in a tidier font.
 
