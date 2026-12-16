@@ -36,7 +36,7 @@ export async function GET(req: NextRequest) {
   const url = sp.get("url") ?? "";
   const url2 = sp.get("url2") ?? "";
   const keyword = sp.get("keyword") ?? "";
-  if (tool !== "brief" && !url) {
+  if (tool !== "brief" && tool !== "keyword-traffic" && !url) {
     return NextResponse.json({ error: "Missing ?url= parameter." }, { status: 400 });
   }
   try {

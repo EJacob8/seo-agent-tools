@@ -33,7 +33,7 @@ python3 botview.py overview https://example.com --json
 - Structured data (JSON-LD) — presence and types
 - Readable-text ratio (real content vs. page weight)
 - `llms.txt` present, valid, and **containing real markdown links** (bare paths fail)
-- AI crawlers allowed in robots.txt — GPTBot, ChatGPT-User, ClaudeBot, Claude-Web, PerplexityBot, Google-Extended, CCBot, Bytespider
+- AI crawlers allowed in robots.txt — OAI-SearchBot, ChatGPT-User, Claude-SearchBot, PerplexityBot, GPTBot, ClaudeBot, Google-Extended, CCBot, Bytespider, Meta-ExternalAgent (the 10 bots in `AI_BOTS` in `botview.py`; Claude-Web was retired by Anthropic and is no longer checked)
 - Sitemap present, with URL count
 
 ### What the overview checks
@@ -54,10 +54,12 @@ Fetching uses `curl` (HTTP/2) under the hood: plain HTTP/1.1 clients get early-c
 
 | Site | Score |
 |---|---|
-| frinjo.me | 94/100 |
+| frinjo.me | 100/100 |
 | igaf.me | 94/100 |
 | usaattorneys.company | 99/100 |
 
-usaattorneys.company scores 99/100 on the live BotView (frinjo.me/botview); a CLI audit from a datacenter IP returns HTTP 403 because Cloudflare's WAF blocks that fetcher — the site itself allows all 8 AI crawlers in robots.txt.
+frinjo.me was re-run after the BotView H1-counting fix and scores 100/100, matching [the sample audit report](../examples/sample-audit-report.md); its earlier 94/100 was the tool's H1 bug, not the site. The igaf.me and usaattorneys.company scores were measured before that fix.
+
+usaattorneys.company scores 99/100 on the live BotView (frinjo.me/botview); a CLI audit from a datacenter IP returns HTTP 403 because Cloudflare's WAF blocks that fetcher — the site itself allowed every AI crawler BotView checked at the time (the 8-bot list, before the 2026-12-01 update to 10 bots).
 
 MIT licensed — see [../LICENSE](../LICENSE).

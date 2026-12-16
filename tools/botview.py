@@ -14,12 +14,14 @@ Usage:
     python3 botview.py overview https://example.com --json
 """
 
+import html
 import json
 import re
 import ssl
 import sys
 import urllib.request
 import urllib.error
+import zlib
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 
@@ -31,6 +33,27 @@ UA = "BotView/0.1 (+https://github.com/rootsiemen/botview)"
 AI_BOTS = ["OAI-SearchBot", "ChatGPT-User", "Claude-SearchBot",
            "PerplexityBot", "GPTBot", "ClaudeBot", "Google-Extended",
            "CCBot", "Bytespider", "Meta-ExternalAgent"]
+
+
+MAX_BODY_BYTES = 2_000_000
+
+
+def _decode_body(raw):
+    """Decode a fetched body as UTF-8 text.
+
+    A body that is a gzip file (a sitemap.xml.gz served as is, detected by
+    its magic bytes 1f 8b rather than the URL) is decompressed first, up to
+    MAX_BODY_BYTES of output. A corrupt one decodes to "" so callers report
+    no content instead of parsing compressed bytes. HTTP Content-Encoding
+    is not involved: neither fetcher asks for it.
+    """
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(
+                raw, MAX_BODY_BYTES)
+        except zlib.error:
+            return ""
+    return raw.decode("utf-8", "replace")
 
 
 def _fetch_curl(url, timeout):
@@ -46,8 +69,9 @@ def _fetch_curl(url, timeout):
             ["curl", "-s", "-L", "--http2", "--max-time", str(timeout),
              "-A", UA, "-w", "\n%{http_code}", url],
             capture_output=True, timeout=timeout + 5)
-        body, _, code = out.stdout.decode("utf-8", "replace").rpartition("\n")
-        return int(code) if code.isdigit() else None, body
+        raw, _, code = out.stdout.rpartition(b"\n")
+        code = code.decode("ascii", "replace")
+        return int(code) if code.isdigit() else None, _decode_body(raw)
     except Exception as e:  # noqa: BLE001
         return None, str(e)
 
@@ -61,8 +85,8 @@ def fetch(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-            raw = r.read(2_000_000)
-            return r.status, raw.decode("utf-8", "replace")
+            raw = r.read(MAX_BODY_BYTES)
+            return r.status, _decode_body(raw)
     except urllib.error.HTTPError as e:
         return e.code, ""
     except Exception:  # noqa: BLE001
@@ -89,10 +113,31 @@ class PageParser(HTMLParser):
         self._in_h1 = False
         self._skip = 0
         self._in_ldjson = False
+        # Depth inside <template> (inert: its content is not rendered
+        # until cloned by script) and inside inline <svg>, whose
+        # <title> is the graphic's accessible name, not the document
+        # title. Neither may supply the page title / H1 / links /
+        # structured data the audit scores.
+        self._template_depth = 0
+        self._svg_depth = 0
+        self._in_svg_title = 0
 
     def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
-        if tag == "title":
+        if tag == "template":
+            self._template_depth += 1
+            return
+        if self._template_depth:
+            return
+        # HTMLParser reports a valueless attribute (<meta name>,
+        # <link rel>) as None, not "". Normalise to "" so the
+        # .lower() checks below cannot crash the whole audit on
+        # such markup, and content/href never become None.
+        a = {name: value or "" for name, value in attrs}
+        if tag == "svg":
+            self._svg_depth += 1
+        elif tag == "title" and self._svg_depth:
+            self._in_svg_title += 1
+        elif tag == "title":
             self._in_title = True
         elif tag == "h1":
             # A second <h1> before the first closes starts a new heading —
@@ -100,19 +145,47 @@ class PageParser(HTMLParser):
             self._flush_h1()
             self._current_h1 = []
             self._in_h1 = True
+        elif tag == "br":
+            # A line break inside a heading is a word boundary, not a
+            # join: "<h1>Buy<br>shoes</h1>" reads "Buy shoes", not
+            # "Buyshoes". Outside a heading this is a no-op.
+            if self._current_h1 is not None:
+                self._current_h1.append(" ")
         elif tag in ("script", "style", "noscript"):
             self._skip += 1
-            if a.get("type") == "application/ld+json":
+            # A script type is a MIME type: its essence is
+            # case-insensitive and may carry parameters, so
+            # "Application/LD+JSON" and
+            # "application/ld+json; charset=utf-8" are JSON-LD too.
+            # An exact string match missed them and the audit wrongly
+            # reported "Structured data (JSON-LD): none found"
+            # (10 points) on such pages.
+            mime = (a.get("type") or "").split(";", 1)[0].strip().lower()
+            if tag == "script" and mime == "application/ld+json":
                 self._in_ldjson = True
         elif tag == "meta" and a.get("name", "").lower() == "description":
             self.meta_desc = a.get("content", "")
-        elif tag == "link" and a.get("rel") == "canonical":
+        elif tag == "link" and "canonical" in a.get("rel", "").lower().split():
+            # rel is a space-separated token list (HTML spec) and is
+            # case-insensitive: rel="alternate canonical" and
+            # rel="Canonical" are canonical links too. An exact
+            # string match missed them and the audit wrongly reported
+            # "Canonical URL: missing" (6 points) on such pages.
             self.canonical = a.get("href", "")
         elif tag == "a" and a.get("href"):
             self.links.append(a["href"])
 
     def handle_endtag(self, tag):
-        if tag == "title":
+        if tag == "template":
+            self._template_depth = max(0, self._template_depth - 1)
+            return
+        if self._template_depth:
+            return
+        if tag == "svg":
+            self._svg_depth = max(0, self._svg_depth - 1)
+        elif tag == "title" and self._in_svg_title:
+            self._in_svg_title -= 1
+        elif tag == "title":
             self._in_title = False
         elif tag == "h1":
             self._in_h1 = False
@@ -123,9 +196,20 @@ class PageParser(HTMLParser):
                 self._in_ldjson = False
 
     def handle_data(self, data):
+        if self._template_depth or self._in_svg_title:
+            return
         if self._in_ldjson:
             for m in re.findall(r'"@type"\s*:\s*"([^"]+)"', data):
                 self.schema_types.append(m)
+            # Array form: "@type": ["Product", "Offer"]. The bracket group is
+            # parsed as JSON so nested objects never leak keys as types, and a
+            # malformed block is skipped instead of raising.
+            for m in re.findall(r'"@type"\s*:\s*(\[[^\]]*\])', data):
+                try:
+                    items = json.loads(m)
+                except ValueError:
+                    continue
+                self.schema_types.extend(item for item in items if isinstance(item, str))
         if self._skip:
             return
         if self._in_h1:
@@ -147,7 +231,16 @@ class PageParser(HTMLParser):
         # None means no heading is open; an empty list means an (unclosed)
         # heading with no text yet, which still counts as one <h1>.
         if self._current_h1 is not None:
-            self.h1.append("".join(self._current_h1).strip())
+            heading = "".join(self._current_h1).strip()
+            self.h1.append(heading)
+            # The heading is readable text too: view() prints text_parts as
+            # "the page as plain text", and audit() measures readable text
+            # from it — so the heading belongs there as well. Appending here
+            # (once per <h1> element, at its close) keeps document order and
+            # cannot double-count: an unclosed heading is flushed exactly
+            # once, by close(). Empty headings add nothing.
+            if heading:
+                self.text_parts.append(heading)
             self._current_h1 = None
 
     def close(self):
@@ -158,28 +251,94 @@ class PageParser(HTMLParser):
         self._flush_h1()
 
 
+def _robots_pattern_match_len(pattern, path):
+    """Length of `pattern` if it matches `path`, else -1.
+
+    Mirrors robotsPatternToRegExp / robotsPatternMatchLen in seo-tools.ts
+    (RFC 9309 section 2.2.3): `*` matches any run of characters, a trailing
+    `$` anchors the end, anything else is literal, and the match is a prefix
+    match from the start of the path. An empty pattern is no rule.
+    """
+    if not pattern:
+        return -1
+    anchored = pattern.endswith("$")
+    body = pattern[:-1] if anchored else pattern
+    regex = "^" + ".*".join(re.escape(part) for part in body.split("*"))
+    if anchored:
+        regex += "$"
+    return len(pattern) if re.match(regex, path) else -1
+
+
+def _root_blocked(groups):
+    """Whether the merged `groups` block the site root, as robotsBlocks in
+    seo-tools.ts decides it: the longest matching pattern wins, and Allow
+    wins a tie (RFC 9309 section 2.2.2)."""
+    best = -1
+    blocked = False
+    for g in groups:
+        for pattern in g["disallow"]:
+            n = _robots_pattern_match_len(pattern, "/")
+            if n >= 0 and n > best:
+                best, blocked = n, True
+        for pattern in g["allow"]:
+            n = _robots_pattern_match_len(pattern, "/")
+            if n >= 0 and n >= best:
+                best, blocked = n, False
+    return blocked
+
+
 def parse_robots(text):
     """Return {bot: 'allowed'|'blocked'|'not mentioned'} for AI bots."""
-    rules = {}
-    current = []
     if not text:
         return {b: "unknown (no robots.txt)" for b in AI_BOTS}
+    # A UTF-8 BOM would otherwise stay on the first key, so the first
+    # "User-agent" line was never recognised and its group was lost.
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    # Parse into user-agent groups (RFC 9309 section 2.2.1), mirroring
+    # parseRobotsFull in seo-tools.ts: consecutive User-agent lines share
+    # one group, and a User-agent line after any rule starts a new group.
+    # The old parser accumulated every agent it had ever seen, so a later
+    # group's "Disallow: /" also blocked agents from earlier groups --
+    # e.g. a wildcard group that only disallowed /admin/ was reported as
+    # blocking every AI crawler once a GPTBot-only block followed it.
+    groups = []  # [{"agents": [...], "disallow": [...], "allow": [...]}]
+    current = None
+    last_was_agent = False
     for line in text.splitlines():
         line = line.split("#")[0].strip()
         if not line or ":" not in line:
             continue
         k, v = [x.strip() for x in line.split(":", 1)]
-        if k.lower() == "user-agent":
-            current.append(v)
-        elif k.lower() == "disallow":
-            for agent in current:
-                if v == "/":
-                    rules[agent.lower()] = "blocked"
+        k = k.lower()
+        if k == "user-agent":
+            if current is None or not last_was_agent:
+                current = {"agents": [], "disallow": [], "allow": []}
+                groups.append(current)
+            current["agents"].append(v)
+            last_was_agent = True
+        else:
+            # A Sitemap line does not terminate a group (section 2.2.4):
+            # rules after it still belong to the current group.
+            last_was_agent = False
+            if current is not None and k in ("disallow", "allow"):
+                current[k].append(v)
     out = {}
     for bot in AI_BOTS:
-        # A wildcard "User-agent: *" rule applies to every bot.
-        out[bot] = rules.get(bot.lower(),
-                             rules.get("*", "allowed (not blocked)"))
+        # Groups naming the bot are merged; the wildcard "*" group is a
+        # fallback that applies only when no group names the bot, so an
+        # explicit "Allow: /" (or path-only rules) for one bot is not
+        # overridden by a wildcard "Disallow: /".
+        applicable = [g for g in groups
+                      if bot.lower() in (a.lower() for a in g["agents"])]
+        if not applicable:
+            applicable = [g for g in groups if "*" in g["agents"]]
+        # A crawler is blocked when the rules block the site root: "/",
+        # and also "/*", "/$" or "*", which the web checker already reads
+        # as blocking. Path-only rules ("/admin/") don't match the root,
+        # and an equally specific Allow wins the tie.
+        blocked = _root_blocked(applicable)
+        out[bot] = "blocked" if blocked else "allowed (not blocked)"
     return out
 
 
@@ -234,18 +393,33 @@ def audit(base):
         "found" if s_full == 200 else "not present (optional)", 4)
 
     # robots.txt — are AI crawlers let in?
-    _, robots = fetch(base + "/robots.txt")
-    bot_rules = parse_robots(robots)
-    blocked = [b for b, v in bot_rules.items() if v == "blocked"]
-    add("AI crawlers not blocked", not blocked,
-        ("blocked: " + ", ".join(blocked)) if blocked
-        else "GPTBot, ClaudeBot, PerplexityBot… all allowed", 12)
+    s_robots, robots = fetch(base + "/robots.txt")
+    if s_robots is None or s_robots == 0:
+        # The fetch failed entirely (DNS/connection error): the file was
+        # never read, so awarding "not blocked" would be a false positive.
+        # curl reports status 000 (i.e. 0) when it gets no HTTP response,
+        # so 0 is a failure too. A genuinely missing robots.txt
+        # (404 / empty body) still means nothing is blocked and keeps the
+        # old behaviour below.
+        bot_rules = {b: "unknown (robots.txt fetch failed)"
+                     for b in AI_BOTS}
+        add("AI crawlers not blocked", False,
+            "robots.txt fetch failed — could not verify", 0, 12)
+    else:
+        bot_rules = parse_robots(robots)
+        blocked = [b for b, v in bot_rules.items() if v == "blocked"]
+        add("AI crawlers not blocked", not blocked,
+            ("blocked: " + ", ".join(blocked)) if blocked
+            else "GPTBot, ClaudeBot, PerplexityBot… all allowed", 12)
 
     # sitemap
     s_sm, sm = fetch(base + "/sitemap.xml")
-    n_urls = len(re.findall(r"<loc>", sm)) if s_sm == 200 else 0
+    sm_pages, sm_children = parse_sitemap(sm) if s_sm == 200 else ([], [])
+    n_urls = len(sm_pages)
     if n_urls:
         sm_detail = f"{n_urls} URLs"
+    elif sm_children:
+        sm_detail = f"sitemap index ({len(sm_children)} sitemaps)"
     elif s_sm != 200:
         # A failed fetch is not the same as an empty sitemap: say so, so a
         # transient error is not misread as a missing sitemap (and --json
@@ -254,7 +428,7 @@ def audit(base):
                      else "fetch failed")
     else:
         sm_detail = "empty"
-    add("Sitemap present", s_sm == 200 and n_urls > 0, sm_detail, 8)
+    add("Sitemap present", bool(sm_pages or sm_children), sm_detail, 8)
 
     score = sum(c["points"] for c in checks)
     max_score = sum(c["max"] for c in checks)
@@ -300,7 +474,10 @@ def generate(base):
         base = "https://" + base
     base = base.rstrip("/")
     _, sm = fetch(base + "/sitemap.xml")
-    urls = re.findall(r"<loc>([^<]+)</loc>", sm)[:60]
+    pages, children = parse_sitemap(sm)
+    # A sitemap index lists child sitemaps, not pages; following them is
+    # #69. Until then, list the child sitemaps as before.
+    urls = (pages or children)[:60]
     if not urls:
         print("No sitemap found — cannot generate. Add a sitemap first.")
         return
@@ -353,10 +530,20 @@ def parse_sitemap(text):
     Anything else is treated as a page list."""
     if not text:
         return [], []
-    locs = re.findall(r"<loc>([^<]+)</loc>", text)
-    if "<sitemapindex" in text:
-        return [], [u.strip() for u in locs]
-    return [u.strip() for u in locs], []
+    # Allow an optional namespace prefix (<sm:loc>) and CDATA-wrapped
+    # values; unescape XML entities (&amp; -> &) in plain values.
+    # CDATA content is literal, so it is not unescaped.
+    locs = []
+    for cdata, plain in re.findall(
+            r"<(?:[\w.-]+:)?loc(?:\s[^>]*)?>"
+            r"(?:<!\[CDATA\[(.*?)\]\]>|([^<]+))"
+            r"</(?:[\w.-]+:)?loc>", text, re.DOTALL):
+        url = cdata.strip() if cdata else html.unescape(plain.strip())
+        if url:
+            locs.append(url)
+    if re.search(r"<(?:[\w.-]+:)?sitemapindex(?:\s|>|/)", text):
+        return [], locs
+    return locs, []
 
 
 def collect_sitemap_urls(base, max_sitemaps=MAX_SITEMAPS):
@@ -403,6 +590,10 @@ def check_page(url):
                 "issues": [f"Unreachable ({detail})"]}
     p = PageParser()
     p.feed(html)
+    # Close the parser so an unclosed <h1> at end-of-file is flushed
+    # (PageParser.close does the flush); without this, overview mode
+    # scored such a page as "Missing or multiple H1".
+    p.close()
     score = 0
     if p.title:
         score += 25
