@@ -387,12 +387,24 @@ def audit(base):
         "found" if s_full == 200 else "not present (optional)", 4)
 
     # robots.txt — are AI crawlers let in?
-    _, robots = fetch(base + "/robots.txt")
-    bot_rules = parse_robots(robots)
-    blocked = [b for b, v in bot_rules.items() if v == "blocked"]
-    add("AI crawlers not blocked", not blocked,
-        ("blocked: " + ", ".join(blocked)) if blocked
-        else "GPTBot, ClaudeBot, PerplexityBot… all allowed", 12)
+    s_robots, robots = fetch(base + "/robots.txt")
+    if s_robots is None or s_robots == 0:
+        # The fetch failed entirely (DNS/connection error): the file was
+        # never read, so awarding "not blocked" would be a false positive.
+        # curl reports status 000 (i.e. 0) when it gets no HTTP response,
+        # so 0 is a failure too. A genuinely missing robots.txt
+        # (404 / empty body) still means nothing is blocked and keeps the
+        # old behaviour below.
+        bot_rules = {b: "unknown (robots.txt fetch failed)"
+                     for b in AI_BOTS}
+        add("AI crawlers not blocked", False,
+            "robots.txt fetch failed — could not verify", 0, 12)
+    else:
+        bot_rules = parse_robots(robots)
+        blocked = [b for b, v in bot_rules.items() if v == "blocked"]
+        add("AI crawlers not blocked", not blocked,
+            ("blocked: " + ", ".join(blocked)) if blocked
+            else "GPTBot, ClaudeBot, PerplexityBot… all allowed", 12)
 
     # sitemap
     s_sm, sm = fetch(base + "/sitemap.xml")
