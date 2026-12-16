@@ -24,7 +24,7 @@ fixes and phased plan here follow the suite's report format (see
 This sample covers the BotView AI-visibility audit only: 12 checks on the
 homepage (reachability, title/meta/canonical, H1, structured data, readable
 text, `llms.txt`, AI-crawler access, sitemap). A full suite audit adds the
-13 checker tools in `tools/src/` (on-page, schema, sitemap, robots.txt,
+18 checker tools in `tools/src/` (on-page, schema, sitemap, robots.txt,
 images, local SEO, backlinks, competitors, internal links, and more) and
 merges everything into one SEO Health Score — see
 [README.md](../README.md#how-the-agent-suite-works).

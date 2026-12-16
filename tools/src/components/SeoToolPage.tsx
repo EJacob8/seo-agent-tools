@@ -20,7 +20,7 @@ export interface SeoToolPageConfig {
 }
 
 /**
- * Shared page shell for the 13 SEO checker tools.
+ * Shared page shell for the 17 SEO checker tools.
  *
  * Every tool page passes its copy in `cfg` plus the `?url=` search param as
  * `initialUrl`; this renders the hero, the interactive `SeoToolRunner`
