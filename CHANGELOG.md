@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- BotView view and generate modes now have unit tests (`tools/test_botview_view_generate.py`, 7 tests) (#129, fixes #127) (2026-12-06).
+- The 4 new analyzers (headings, readability, serp-preview, security-headers) are now exposed in the web UI (#87, fixes #72) (2026-12-04).
+- BotView site-overview crawl mode (#38, fixes #7) (2026-11-30).
+- Open Graph/Twitter meta tags and a favicon on the GitHub Pages site (#52, fixes #45) (2026-11-30).
+- `og:image` for the GitHub Pages site (#68, fixes #59) (2026-11-30).
+- Unit tests for the `tools/botview.py` audit path, plus a fix for wildcard robots rules (#66, fixes #39) (2026-11-30).
+- CI now validates `SKILL.md` structure (#56, fixes #42) (2026-11-30).
 - Keyword Traffic Checker (fixes #6, 2026-12-05): the 14th tool's page
   and analyzer now live in `tools/src/` — `keyword-traffic-checker/page.tsx`
   plus a `keyword-traffic` analyzer in `seo-tools.ts` (keyword length /
@@ -49,26 +56,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generation) and `ecommerce-seo` (money pages, facet traps, dead
   products, feeds) — the suite is now 10 skills, all passing the format
   validator (2026-11-30).
-
-### Fixed
-- `skills/.expected-incomplete` still listed schema-gaps after its
-  expansion merged, which failed the skill-format validator on main;
-  the list is now empty (2026-11-30).
-- BotView counted text chunks inside a single `<h1>` as multiple headings,
-  falsely flagging pages whose heading text is split across nested markup.
-  `PageParser` now counts `<h1>` elements (2026-11-30).
-- Nested `<h1>` before the previous one closes, an empty unclosed `<h1>`
-  at end-of-file, and words split across inline markup ("Hel<b>lo</b>")
-  are now counted/joined correctly in `PageParser`.
-- The sitemap check now says `fetch failed (HTTP …)` when the fetch
-  fails, instead of the same "missing/empty" as a genuinely empty sitemap.
-- README sample-audit score corrected to 100/100; the ai-visibility skill
-  no longer says BotView counts H1 text nodes (2026-11-30).
-- Re-ran the frinjo.me sample audit with the fix: 100/100 (was 94/100);
-  `examples/sample-audit-report.md` updated from the real re-run
-  (2026-11-30).
-
-### Added
 - CI now runs the BotView Python unit tests (`tools/test_botview_overview.py`,
   10 tests) on every push and PR (#58) (2026-11-30).
 - Test suite for the 18 analyzers in `tools/src/lib/seo-tools.ts`:
@@ -89,7 +76,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agent suite (`agents/SKILL.md`) and the MIT license (2026-11-26).
 - Initial project README (2026-11-26).
 
+### Fixed
+- The Images check now weighs image files served without a `Content-Length` header (chunked responses, most CDNs and image proxies) by counting their bytes, up to just past the 500 KB fail line and without keeping them. It read 1 KB of each file as text and took that as the size, so every such image looked 1 KB and a page whose only image was 600 KB scored 100. Files that send `Content-Length` are scored as before (#203) (2026-12-16).
+- The Schema, Local SEO and Competitor checks no longer count JSON-LD inside HTML comments or `<template>` elements, and the Schema check's microdata count no longer counts `itemtype` there: a page whose only structured data was commented out was told "Found 2 schema types" and scored 77. `readJsonLd` and the microdata count now drop comments and templates but keep real `<script>` blocks (#202) (2026-12-16).
+- BotView's robots.txt check now reads `Disallow: /*`, `Disallow: /$` and `Disallow: *` as blocking an AI crawler, as the web checker's `robotsBlocks` already did (RFC 9309 section 2.2.3): a site keeping GPTBot out with `/*` was reported as allowing every AI crawler and given the 12 "AI crawlers not blocked" points. The rule that blocks the root is now picked the same way (longest match wins, Allow wins a tie), path-only rules still don't count, and a UTF-8 BOM no longer drops the first group (#204) (2026-12-16).
+- BotView no longer crashes on valueless attributes (`<meta name>`, `<link rel>`): `HTMLParser` reports them as `None`, and the `.lower()` checks on them raised `AttributeError`, killing the whole audit; a valueless `content`/`href` also left the meta description/canonical as `None` instead of `""` (2026-12-15).
+- The TypeScript checkers no longer read the title, meta description, canonical, images, links or H1/H2 headings from markup that never renders: HTML comments, `<script>`, `<style>`, `<noscript>`, `<template>` and inline `<svg>` (an icon's `<title>` was reported as the document title, and template or commented-out `<img>`/`<a>` tags inflated the image and internal-link counts). `getTitle`, `getMeta`, `getCanonical`, `collectImages`, `countLinks`, `collectLinks`, `extractTitle`, `extractMetaDescription` and the remaining H1/H2 counts now strip the same blocks as the headings check (#189) (2026-12-15).
+- BotView's audit and generate modes now read sitemap entries through the shared `parse_sitemap` helper (#192, fixes #191), so sitemap-index child sitemaps are told apart from page URLs and namespace-prefixed, CDATA-wrapped and XML-escaped `<loc>` values are read the same way as in the overview crawl (2026-12-15).
+- BotView no longer treats an inline SVG's `<title>` (the graphic's accessible name) as the document title — a page with no `<title>` but an icon gained the Title tag points, and icon names were appended to real titles (`Real Page TitleMenu`) — and inert `<template>` content no longer supplies the title, H1, links, structured data or readable text the audit scores (2026-12-14).
+- Word counts in the On-Page, AI Readiness, Local SEO, Competitor and Content Brief checks no longer include inert `<template>` content or SVG `<text>` labels; `visibleText()` now strips the same non-rendered blocks as the headings check (#182) (2026-12-14).
+- The Schema, Local SEO and Competitor checks now recognise JSON-LD script blocks whose `type` has MIME parameters, surrounding whitespace, other letter case or no quotes (`application/ld+json; charset=utf-8`, `type=application/ld+json`), matching BotView; such pages were reported as having no structured data (#181) (2026-12-14).
+- Gzipped sitemaps (`sitemap.xml.gz`, declared in robots.txt or listed in a sitemap index) are now decompressed before their `<loc>` entries are read, in the Sitemap checker and in BotView's sitemap collection; they used to be decoded as text and report 0 URLs. Detection uses the gzip magic bytes, and a corrupt file reports no URLs instead of failing (#183) (2026-12-14).
+- Attribute reader now matches exact attribute names only: `data-src`/`data-alt`/`data-href`/`data-name`/`data-content`/`data-rel` are no longer read as `src`/`alt`/`href`/`name`/`content`/`rel`, so lazy-load placeholders and analytics `data-*` attributes stop shadowing the real attributes; the `data-src` fallback for images without `src` still works (fixes #157) (2026-12-12).
+- BotView now parses robots.txt into user-agent groups (RFC 9309): a later group's `Disallow: /` no longer blocks agents from earlier groups, and a bot with its own group (e.g. `Allow: /`) is no longer overridden by a wildcard `Disallow: /` (2026-12-13).
+- BotView now recognises JSON-LD script blocks whose `type` differs only in case, surrounding whitespace, or MIME parameters (`Application/LD+JSON`, `application/ld+json; charset=utf-8`); previously only an exact `application/ld+json` was detected and such pages wrongly lost the 10-point Structured data check (2026-12-13).
+- Headings inside comments and non-rendered HTML blocks are now ignored by the structure and on-page checks (#169) (2026-12-12).
+- Commas inside `srcset` candidate URLs are now preserved, so CDN transform and data-URI URLs are no longer split (#170) (2026-12-12).
+- Technical checker now resolves relative canonical hrefs before checking the target (#163) (2026-12-12).
+- Local SEO and Competitor checks now detect array-form JSON-LD types (#162) (2026-12-11).
+- Skill-format validator no longer counts `##` headings inside fenced code blocks as document structure, so required sections that only appear in an embedded example template no longer pass validation (2026-12-12).
+- Image checker now reads `srcset` and `<picture>`/`<source>`: a WebP/AVIF source counts as modern format, a srcset-only `<img>` is sampled by its largest candidate instead of the page URL, and an empty `src` no longer resolves to the page itself (2026-12-11).
+- BotView now recognises canonical links whose `rel` is a multi-value token list (`rel="alternate canonical"`) or capitalised (`rel="Canonical"`); previously only an exact `rel="canonical"` was detected and such pages wrongly lost the 6-point Canonical URL check (2026-12-09).
+- Sample audit report checker count corrected from 13 to 18 (#140) (2026-12-09).
+- Skills docs no longer claim 13 checker tools; the suite has 18 analyzers (#138, fixes #136) (2026-12-08).
+- ai-visibility skill now lists the 10 current AI crawlers; retired Claude-Web dropped (#137, fixes #135) (2026-12-08).
+- CONTRIBUTING.md test count corrected from 107 to 135 (#132) (2026-12-07).
+- BotView no longer joins words across a `<br>` inside an `<h1>`
+  ("Buy<br>shoes" was recorded as "Buyshoes"); `check_page()` now
+  closes the parser, so an unclosed `<h1>` at end-of-file counts in
+  site-overview mode instead of scoring "Missing or multiple H1"
+  (follow-up to #64) (2026-12-06).
+- README tests count corrected from 123 to 135 (#128, fixes #126) (2026-12-06).
+- CI runs the BotView unit tests once instead of twice (#122, fixes #117) (2026-12-05).
+- Readability scores calibrated for English are now flagged for non-English text (#85, fixes #75) (2026-12-05).
+- Stale counts in README, the docs page and CHANGELOG corrected after the Nov 30-Dec 1 growth wave (#109, fixes #103) (2026-12-03).
+- `estimatePixelWidth` calibrated against real Chrome title rendering (#96, fixes #74) (2026-12-03).
+- Stale guards removed from the CI typescript job (#63, fixes #57) (2026-11-30).
+- `skills/.expected-incomplete` still listed schema-gaps after its
+  expansion merged, which failed the skill-format validator on main;
+  the list is now empty (2026-11-30).
+- BotView counted text chunks inside a single `<h1>` as multiple headings,
+  falsely flagging pages whose heading text is split across nested markup.
+  `PageParser` now counts `<h1>` elements (2026-11-30).
+- Nested `<h1>` before the previous one closes, an empty unclosed `<h1>`
+  at end-of-file, and words split across inline markup ("Hel<b>lo</b>")
+  are now counted/joined correctly in `PageParser`.
+- The sitemap check now says `fetch failed (HTTP …)` when the fetch
+  fails, instead of the same "missing/empty" as a genuinely empty sitemap.
+- README sample-audit score corrected to 100/100; the ai-visibility skill
+  no longer says BotView counts H1 text nodes (2026-11-30).
+- Re-ran the frinjo.me sample audit with the fix: 100/100 (was 94/100);
+  `examples/sample-audit-report.md` updated from the real re-run
+  (2026-11-30).
+- Robots.txt parser verified against RFC 9309 and the gaps found were
+  fixed (#23) (2026-11-30).
+
 ### Changed
+- The schema-gaps skill now ignores commented-out and `<template>` JSON-LD blocks, handles `@graph` types, and covers required fields for unlisted types (#99) (2026-12-13).
+- The content-clusters skill is now a full step-by-step workflow (#50, fixes #17) (2026-11-30).
+- The local-seo skill is now a full step-by-step workflow (#37, fixes #16) (2026-11-30).
+- The schema-gaps skill is now a full step-by-step workflow (#55, fixes #15) (2026-11-30).
 - Five skills expanded into full step-by-step workflows: brand-mentions
   (#24), technical-audit (#29), ai-visibility (#31), llms-txt (#32), and
   gsc-regex (#33) (2026-11-30).
@@ -99,8 +145,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and Meta-ExternalAgent (#27) (2026-11-30). Claude-Web was retired by
   Anthropic and is not in the list (see Added above).
 
-### Fixed
-- Robots.txt parser verified against RFC 9309 and the gaps found were
-  fixed (#23) (2026-11-30).
-
-[Unreleased]: https://github.com/rootsiemen/seo-agent-tools/commits/main
+[Unreleased]: https://github.com/loophalt/seo-agent-tools/commits/main
