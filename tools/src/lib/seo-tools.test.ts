@@ -197,6 +197,15 @@ describe("collectLinks", () => {
       [`${ORIGIN}/dir/sibling`, `${ORIGIN}/up`],
     );
   });
+
+  it("does not read data-href/data-rel as href/rel", () => {
+    const html = `<a data-href="https://example.org/" data-rel="nofollow" href="/real">Real</a>`;
+    const links = collectLinks(html, `${ORIGIN}/`);
+    assert.equal(links.length, 1);
+    assert.equal(links[0].href, `${ORIGIN}/real`);
+    assert.equal(links[0].internal, true);
+    assert.equal(links[0].rel, "");
+  });
 });
 
 describe("collectImages — srcset and <picture>", () => {
@@ -253,6 +262,21 @@ describe("collectImages — srcset and <picture>", () => {
     assert.equal(images.length, 1);
     assert.equal(images[0].src, "");
     assert.equal(images[0].format, "unknown");
+  });
+
+  it("does not let data-src shadow src or data-alt count as alt", () => {
+    const [image] = collectImages(
+      `<img data-src="/lazy.jpg" src="/real.jpg" data-alt="tracking">`,
+      `${ORIGIN}/`,
+    );
+    assert.equal(image.src, `${ORIGIN}/real.jpg`);
+    assert.equal(image.alt, null);
+  });
+
+  it("still falls back to data-src when there is no src", () => {
+    const [image] = collectImages(`<img data-src="/lazy.jpg" alt="Lazy">`, `${ORIGIN}/`);
+    assert.equal(image.src, `${ORIGIN}/lazy.jpg`);
+    assert.equal(image.alt, "Lazy");
   });
 
   it("keeps plain <img src> behaviour unchanged and in order", () => {
