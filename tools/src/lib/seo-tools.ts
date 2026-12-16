@@ -12,6 +12,7 @@
 
 import { lookup } from "node:dns/promises";
 import net from "node:net";
+import { constants as zlibConstants, createGunzip } from "node:zlib";
 
 export type SeoToolId =
   | "technical"
@@ -31,7 +32,8 @@ export type SeoToolId =
   | "readability"
   | "serp-preview"
   | "security-headers"
-  | "hreflang";
+  | "hreflang"
+  | "keyword-traffic";
 
 export const SEO_TOOL_IDS: SeoToolId[] = [
   "technical",
@@ -52,6 +54,7 @@ export const SEO_TOOL_IDS: SeoToolId[] = [
   "serp-preview",
   "security-headers",
   "hreflang",
+  "keyword-traffic",
 ];
 
 export type SeoCheckStatus = "pass" | "warn" | "fail";
@@ -95,6 +98,47 @@ const MAX_BODY = 2 * 1024 * 1024;
 
 /* ---------------- SSRF protection ---------------- */
 
+/** Parses a valid IPv6 literal (with optional zone ID or embedded dotted-quad IPv4) into 16 bytes. */
+function parseIPv6Bytes(ip: string): Uint8Array | null {
+  const withoutZone = ip.split("%")[0].toLowerCase();
+  const parts = withoutZone.split("::");
+  if (parts.length > 2) return null;
+
+  const parseGroups = (segment: string): number[] | null => {
+    if (!segment) return [];
+    const tokens = segment.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const octets = tok.split(".").map(Number);
+        if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  const head = parseGroups(parts[0]);
+  const tail = parts.length === 2 ? parseGroups(parts[1]) : [];
+  if (!head || !tail) return null;
+
+  const missing = 8 - (head.length + tail.length);
+  if ((parts.length === 1 && missing !== 0) || (parts.length === 2 && missing < 1)) return null;
+
+  const hextets = [...head, ...new Array<number>(missing).fill(0), ...tail];
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    bytes[i * 2] = (hextets[i] >> 8) & 0xff;
+    bytes[i * 2 + 1] = hextets[i] & 0xff;
+  }
+  return bytes;
+}
+
 export function isPrivateIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
     const p = ip.split(".").map(Number);
@@ -114,17 +158,41 @@ export function isPrivateIp(ip: string): boolean {
     return false;
   }
   if (net.isIPv6(ip)) {
-    const v = ip.toLowerCase();
-    if (v === "::1" || v === "::") return true; // loopback / unspecified
-    if (v.startsWith("fe8") || v.startsWith("fe9") || v.startsWith("fea") || v.startsWith("feb")) return true; // link-local fe80::/10
-    if (v.startsWith("fc") || v.startsWith("fd")) return true; // unique local fc00::/7
-    if (v.startsWith("ff")) return true; // multicast
-    if (v.startsWith("2001:db8")) return true; // documentation
-    if (v.startsWith("::ffff:")) {
-      const mapped = v.slice("::ffff:".length);
-      if (net.isIPv4(mapped)) return isPrivateIp(mapped);
+    const b = parseIPv6Bytes(ip);
+    if (!b) return true;
+    const isZeroPrefix96 =
+      b[0] === 0 && b[1] === 0 && b[2] === 0 && b[3] === 0 &&
+      b[4] === 0 && b[5] === 0 && b[6] === 0 && b[7] === 0 &&
+      b[8] === 0 && b[9] === 0 && b[10] === 0 && b[11] === 0;
+    const v4Tail = `${b[12]}.${b[13]}.${b[14]}.${b[15]}`;
+    // :: (unspecified) and ::1 (loopback)
+    if (isZeroPrefix96 && b[12] === 0 && b[13] === 0 && b[14] === 0 && (b[15] === 0 || b[15] === 1)) return true;
+    // IPv4-compatible ::/96 (e.g. ::127.0.0.1, ::7f00:1, ::10.0.0.1)
+    if (isZeroPrefix96) return isPrivateIp(v4Tail);
+    // IPv4-mapped ::ffff:0:0/96
+    if (
+      b[0] === 0 && b[1] === 0 && b[2] === 0 && b[3] === 0 &&
+      b[4] === 0 && b[5] === 0 && b[6] === 0 && b[7] === 0 &&
+      b[8] === 0 && b[9] === 0 && b[10] === 0xff && b[11] === 0xff
+    ) {
+      return isPrivateIp(v4Tail);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+    if (
+      b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b &&
+      b[4] === 0 && b[5] === 0 && b[6] === 0 && b[7] === 0 &&
+      b[8] === 0 && b[9] === 0 && b[10] === 0 && b[11] === 0
+    ) {
+      return isPrivateIp(v4Tail);
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+    if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b && b[4] === 0x00 && b[5] === 0x01) {
       return true;
     }
+    if (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) return true; // link-local fe80::/10
+    if ((b[0] & 0xfe) === 0xfc) return true; // unique local fc00::/7
+    if (b[0] === 0xff) return true; // multicast ff00::/8
+    if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x0d && b[3] === 0xb8) return true; // documentation 2001:db8::/32
     return false;
   }
   return true; // not a parseable IP — treat as unsafe when used as an IP
@@ -184,10 +252,52 @@ interface FetchResult {
   finalUrl: string;
   ms: number;
   redirects: number;
+  /** With `measureOnly`, the body bytes read off the wire (see fetchSafe). */
+  bytes?: number;
 }
 
-/** Fetch with manual redirect following; every hop is SSRF-checked. */
-export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<FetchResult> {
+interface FetchSafeOptions {
+  /**
+   * Count the body's bytes instead of decoding it, stopping once more than
+   * `maxBody` bytes have arrived; `body` is left empty. A response that
+   * declares a positive Content-Length is not read at all. Used to weigh
+   * image files without keeping them (#203).
+   */
+  measureOnly?: boolean;
+}
+
+/** True when `bytes` start with the gzip magic number (1f 8b). */
+function isGzip(bytes: Uint8Array): boolean {
+  return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+/**
+ * Decompress a gzip file to text, stopping at `maxChars`. A truncated stream
+ * (the compressed body was capped) yields what it has; a corrupt one throws.
+ */
+async function gunzipText(data: Uint8Array, maxChars: number): Promise<string> {
+  const gunzip = createGunzip({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
+  gunzip.end(data);
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of gunzip) {
+    text += decoder.decode(chunk as Uint8Array, { stream: true });
+    if (text.length > maxChars) {
+      gunzip.destroy();
+      return text.slice(0, maxChars);
+    }
+  }
+  return text + decoder.decode();
+}
+
+/**
+ * Fetch with manual redirect following; every hop is SSRF-checked.
+ *
+ * A body that is a gzip file (a `sitemap.xml.gz` served as is, detected by
+ * its magic bytes rather than the URL) is decompressed before it is returned.
+ * HTTP `Content-Encoding: gzip` is already undone by `fetch` itself.
+ */
+export async function fetchSafe(input: string, maxBody = MAX_BODY, opts: FetchSafeOptions = {}): Promise<FetchResult> {
   let current = input;
   let redirects = 0;
   const start = Date.now();
@@ -223,14 +333,52 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<Fetc
         continue;
       }
     }
+    if (opts.measureOnly) {
+      let bytes = 0;
+      try {
+        if (res.body && !(Number(res.headers.get("content-length")) > 0)) {
+          const reader = res.body.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes += value.length;
+            if (bytes > maxBody) {
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+          }
+        } else {
+          await res.body?.cancel().catch(() => undefined);
+        }
+      } catch {
+        // keep the count so far
+      }
+      return { status: res.status, headers: res.headers, body: "", bytes, finalUrl: current, ms: Date.now() - start, redirects };
+    }
     let body = "";
     try {
       if (res.body) {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
+        let gzipped: Uint8Array[] | null = null;
+        let gzippedBytes = 0;
+        let first = true;
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (first) {
+            first = false;
+            if (isGzip(value)) gzipped = [];
+          }
+          if (gzipped) {
+            gzipped.push(value);
+            gzippedBytes += value.length;
+            if (gzippedBytes > maxBody) {
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+            continue;
+          }
           body += decoder.decode(value, { stream: true });
           if (body.length > maxBody) {
             body = body.slice(0, maxBody);
@@ -238,7 +386,8 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<Fetc
             break;
           }
         }
-        body += decoder.decode();
+        if (gzipped) body = await gunzipText(Buffer.concat(gzipped), maxBody);
+        else body += decoder.decode();
       } else {
         body = (await res.text()).slice(0, maxBody);
       }
@@ -250,9 +399,13 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<Fetc
 }
 
 /** fetchSafe that never throws — returns null on any failure. */
-async function fetchSafeOrNull(input: string, maxBody = MAX_BODY): Promise<FetchResult | null> {
+async function fetchSafeOrNull(
+  input: string,
+  maxBody = MAX_BODY,
+  opts: FetchSafeOptions = {},
+): Promise<FetchResult | null> {
   try {
-    return await fetchSafe(input, maxBody);
+    return await fetchSafe(input, maxBody, opts);
   } catch {
     return null;
   }
@@ -286,17 +439,18 @@ function stripTags(s: string): string {
     .trim();
 }
 
+// Same non-rendered blocks as the headings and readability helpers: comments,
+// script, style, noscript, inert <template> content and SVG labels.
 function visibleText(html: string): string {
-  const noScripts = html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ");
-  return stripTags(noScripts);
+  return stripTags(stripNonRenderedBlocks(html));
 }
 
 function attr(tag: string, name: string): string | null {
-  const m = tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
+  // Exact attribute names only: require whitespace before the name so
+  // data-src/data-alt/data-href are not read as src/alt/href (a hyphen is
+  // a non-word character, so \b would match inside data-* names). Asking
+  // for "data-src" itself still works — the full name follows whitespace.
+  const m = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
   return m ? (m[1] ?? m[2] ?? m[3] ?? "") : null;
 }
 
@@ -313,12 +467,12 @@ function tagContents(html: string, name: string): string[] {
 }
 
 function getTitle(html: string): string | null {
-  const t = tagContents(html, "title")[0];
+  const t = tagContents(stripNonRenderedBlocks(html), "title")[0];
   return t ? t : null;
 }
 
 function getMeta(html: string, key: string, byProperty = false): string | null {
-  for (const tag of allTags(html, "meta")) {
+  for (const tag of allTags(stripNonRenderedBlocks(html), "meta")) {
     const k = byProperty ? attr(tag, "property") : attr(tag, "name");
     if (k && k.toLowerCase() === key.toLowerCase()) return attr(tag, "content");
   }
@@ -326,7 +480,7 @@ function getMeta(html: string, key: string, byProperty = false): string | null {
 }
 
 function getCanonical(html: string): string | null {
-  for (const tag of allTags(html, "link")) {
+  for (const tag of allTags(stripNonRenderedBlocks(html), "link")) {
     const rel = attr(tag, "rel");
     if (rel && rel.toLowerCase().split(/\s+/).includes("canonical")) return attr(tag, "href");
   }
@@ -341,7 +495,7 @@ function getFavicon(html: string): string | null {
   return null;
 }
 
-interface ImgInfo {
+export interface ImgInfo {
   src: string;
   alt: string | null;
   format: string;
@@ -349,21 +503,127 @@ interface ImgInfo {
   hasDims: boolean;
 }
 
-function collectImages(html: string, base: string): ImgInfo[] {
-  const out: ImgInfo[] = [];
-  for (const tag of allTags(html, "img")) {
-    const rawSrc = attr(tag, "src") ?? attr(tag, "data-src") ?? "";
-    let src = rawSrc;
-    try {
-      src = new URL(rawSrc, base).toString();
-    } catch {
-      // keep raw
+function imageFormatOf(url: string): string {
+  const clean = url.split(/[?#]/)[0];
+  const ext = clean.includes(".") ? clean.slice(clean.lastIndexOf(".") + 1).toLowerCase() : "";
+  return ["jpg", "jpeg", "png", "webp", "avif", "svg", "gif", "bmp", "ico"].includes(ext)
+    ? ext
+    : "unknown";
+}
+
+/** Commas inside URL tokens are data (CDN transforms, data URIs). */
+function srcsetParts(srcset: string): string[] {
+  const parts: string[] = [];
+  let i = 0;
+  while (i < srcset.length) {
+    while (i < srcset.length && /[\s,]/.test(srcset[i])) i++;
+    const start = i;
+    while (i < srcset.length && !/\s/.test(srcset[i])) i++;
+    if (start === i) break;
+
+    // A trailing comma ends a descriptorless candidate. Otherwise
+    // include the descriptor up to the next comma.
+    if (srcset[i - 1] === ",") {
+      let end = i;
+      while (srcset[end - 1] === ",") end--;
+      parts.push(srcset.slice(start, end));
+    } else {
+      while (i < srcset.length && srcset[i] !== ",") i++;
+      parts.push(srcset.slice(start, i));
     }
-    const clean = src.split(/[?#]/)[0];
-    const ext = clean.includes(".") ? clean.slice(clean.lastIndexOf(".") + 1).toLowerCase() : "";
-    const format = ["jpg", "jpeg", "png", "webp", "avif", "svg", "gif", "bmp", "ico"].includes(ext)
-      ? ext
-      : "unknown";
+  }
+  return parts;
+}
+
+/** Candidate URLs from a srcset attribute, in document order. */
+function srcsetCandidates(srcset: string | null): string[] {
+  if (!srcset) return [];
+  const out: string[] = [];
+  for (const part of srcsetParts(srcset)) {
+    const url = part.trim().split(/\s+/)[0];
+    if (url) out.push(url);
+  }
+  return out;
+}
+
+/**
+ * The largest srcset candidate (by w/x descriptor), or the first when no
+ * descriptor is present. This is the URL sampled for reachability/weight
+ * when an <img> has no src of its own.
+ */
+function bestSrcsetCandidate(srcset: string | null): string | null {
+  if (!srcset) return null;
+  let best: string | null = null;
+  let bestWeight = -1;
+  for (const part of srcsetParts(srcset)) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const descriptor = tokens[1] ? tokens[1].match(/^(\d+(?:\.\d+)?)(?:w|x)$/i) : null;
+    const weight = descriptor ? Number(descriptor[1]) : 0;
+    if (weight > bestWeight) {
+      best = tokens[0];
+      bestWeight = weight;
+    }
+  }
+  return best;
+}
+
+export function collectImages(html: string, base: string): ImgInfo[] {
+  const out: ImgInfo[] = [];
+  // Walk <picture> blocks and standalone <img> tags in document order so a
+  // picture's <source> candidates are credited to the <img> inside it,
+  // while alt/dimensions/lazy keep reading from that <img> as before.
+  const re = /<picture\b[^>]*>[\s\S]*?<\/picture>|<img\b[^>]*>/gi;
+  const renderedHtml = stripNonRenderedBlocks(html);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(renderedHtml))) {
+    const block = m[0];
+    const isPicture = /^<picture\b/i.test(block);
+    const tag = isPicture ? allTags(block, "img")[0] : block;
+    if (!tag) continue;
+    const sourceTags = isPicture ? allTags(block, "source") : [];
+    const imgSrcset = attr(tag, "srcset");
+    const sourceCandidates: string[] = [];
+    const typeFormats: string[] = [];
+    for (const sourceTag of sourceTags) {
+      for (const candidate of srcsetCandidates(attr(sourceTag, "srcset"))) {
+        sourceCandidates.push(candidate);
+      }
+      const sourceSrc = attr(sourceTag, "src");
+      if (sourceSrc) sourceCandidates.push(sourceSrc);
+      const type = (attr(sourceTag, "type") ?? "").toLowerCase();
+      if (type === "image/webp") typeFormats.push("webp");
+      else if (type === "image/avif") typeFormats.push("avif");
+    }
+    // An empty/missing src must never resolve to the page URL itself:
+    // fall back to a srcset candidate, and leave src empty when the
+    // markup offers no fetchable URL at all.
+    const rawSrc =
+      attr(tag, "src") ||
+      attr(tag, "data-src") ||
+      bestSrcsetCandidate(imgSrcset) ||
+      sourceCandidates[0] ||
+      "";
+    let src = rawSrc;
+    if (rawSrc) {
+      try {
+        src = new URL(rawSrc, base).toString();
+      } catch {
+        // keep raw
+      }
+    }
+    const offered = [rawSrc, ...srcsetCandidates(imgSrcset), ...sourceCandidates];
+    const offeredFormats = offered.map(imageFormatOf);
+    // If any offered candidate (or a <source type>) is WebP/AVIF, modern
+    // browsers get a modern format even when the fallback <img src> is a
+    // legacy JPEG/PNG. Plain <img src> pages score exactly as before.
+    const modern =
+      typeFormats[0] ?? offeredFormats.find((f) => f === "webp" || f === "avif");
+    let format = imageFormatOf(src);
+    if (modern) format = modern;
+    else if (format === "unknown") {
+      format = offeredFormats.find((f) => f !== "unknown") ?? "unknown";
+    }
     out.push({
       src,
       alt: attr(tag, "alt"),
@@ -379,7 +639,7 @@ function countLinks(html: string, finalUrl: string): { internal: number; externa
   let internal = 0;
   let external = 0;
   const origin = new URL(finalUrl).origin;
-  for (const tag of allTags(html, "a")) {
+  for (const tag of allTags(stripNonRenderedBlocks(html), "a")) {
     const href = attr(tag, "href");
     if (!href || href.startsWith("#") || /^(mailto|tel|javascript):/i.test(href)) continue;
     try {
@@ -625,14 +885,25 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
   // nothing — a canonical pointing at a 404 or a noindexed page
   // silently discards this page's signals. Fetch and judge it.
   if (canonical) {
-    const canonNorm = canonical.replace(/\/$/, "");
+    // A canonical href is commonly relative ("/about") or
+    // protocol-relative ("//example.com/about"): resolve it against the
+    // fetched page URL before comparing or fetching it, or a perfectly
+    // valid canonical is reported as unreachable.
+    let canonicalUrl: string | null = null;
+    try {
+      canonicalUrl = new URL(canonical, page.finalUrl).toString();
+    } catch {
+      canonicalUrl = null;
+    }
+    const canonicalTarget = canonicalUrl ?? canonical;
+    const canonNorm = canonicalTarget.replace(/\/$/, "");
     const selfNorm = page.finalUrl.replace(/\/$/, "");
     if (canonNorm === selfNorm) {
       checks.push(
         mk("Canonical target valid", "pass", "The canonical is self-referencing — this page declares itself the preferred version.", 2),
       );
     } else {
-      const target = await fetchSafeOrNull(canonical);
+      const target = canonicalUrl ? await fetchSafeOrNull(canonicalUrl) : null;
       const targetNoindex = target
         ? /noindex/i.test(getMeta(target.body, "robots") ?? "") ||
           /noindex/i.test(target.headers.get("x-robots-tag") ?? "")
@@ -642,12 +913,12 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
           "Canonical target valid",
           !target || target.status >= 400 ? "fail" : targetNoindex ? "fail" : "pass",
           !target
-            ? `Canonical target ${canonical} could not be fetched — the canonical points at an unreachable page, so search engines will likely ignore it.`
+            ? `Canonical target ${canonicalTarget} could not be fetched — the canonical points at an unreachable page, so search engines will likely ignore it.`
             : target.status >= 400
-              ? `Canonical target ${canonical} returns HTTP ${target.status} — canonicalizing to a broken page throws this page's signals away.`
+              ? `Canonical target ${canonicalTarget} returns HTTP ${target.status} — canonicalizing to a broken page throws this page's signals away.`
               : targetNoindex
-                ? `Canonical target ${canonical} is itself noindexed — the chain leads nowhere indexable.`
-                : `Canonical target ${canonical} returns HTTP ${target.status} and is indexable.`,
+                ? `Canonical target ${canonicalTarget} is itself noindexed — the chain leads nowhere indexable.`
+                : `Canonical target ${canonicalTarget} returns HTTP ${target.status} and is indexable.`,
           2,
         ),
       );
@@ -691,7 +962,7 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
       2,
     ),
   );
-  const h1s = tagContents(html, "h1");
+  const h1s = tagContents(stripNonRenderedBlocks(html), "h1");
   checks.push(
     mk(
       "H1 heading",
@@ -767,52 +1038,103 @@ function getPath(obj: unknown, path: string): unknown {
   return cur;
 }
 
-async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolResult> {
-  const html = page.body;
-  const checks: WCheck[] = [];
-  const blocks = html.match(/<script[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) ?? [];
+interface TypedSchemaNode {
+  type: string;
+  node: Record<string, unknown>;
+}
+
+// A script `type` is a MIME type: its essence is case-insensitive and it may
+// carry parameters, so `Application/LD+JSON`, ` application/ld+json ` and
+// `application/ld+json; charset=utf-8` are JSON-LD too (as in BotView). The
+// attribute may also be unquoted.
+function isJsonLdScript(attrs: string): boolean {
+  const m = attrs.match(/(?:^|\s)type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+  const type = m ? (m[1] ?? m[2] ?? m[3] ?? "") : "";
+  return type.split(";")[0].trim().toLowerCase() === "application/ld+json";
+}
+
+/**
+ * Remove HTML comments and `<template>` contents, keeping every `<script>`
+ * element. Structured data inside a comment or an inert template never
+ * reaches a crawler, but JSON-LD itself lives in `<script>`, which
+ * stripNonRenderedBlocks also removes (#202). Scripts are matched in the
+ * same pass, so a `<!--` inside a script's text is not taken for a comment,
+ * while a script inside a comment or a template goes with it.
+ */
+function stripInertMarkup(html: string): string {
+  return html.replace(
+    /<script\b[^>]*>[\s\S]*?<\/script\s*>|<!--[\s\S]*?-->|<template\b[^>]*>[\s\S]*?<\/template\s*>/gi,
+    (block) => (/^<script/i.test(block) ? block : " "),
+  );
+}
+
+function readJsonLd(html: string) {
   const parsed: unknown[] = [];
+  let blockCount = 0;
   let invalid = 0;
-  for (const block of blocks) {
-    const inner = block.replace(/<script[^>]*>/i, "").replace(/<\/script>/i, "").trim();
+  for (const [, attrs, inner] of stripInertMarkup(html).matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
+    if (!isJsonLdScript(attrs)) continue;
+    blockCount++;
     try {
-      parsed.push(JSON.parse(inner));
+      parsed.push(JSON.parse(inner.trim()));
     } catch {
       invalid++;
     }
   }
+  return { blockCount, parsed, invalid };
+}
+
+function collectSchemaNodes(parsed: unknown[]): TypedSchemaNode[] {
+  const typedNodes: TypedSchemaNode[] = [];
+  const pending = parsed.slice().reverse();
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || typeof node !== "object") continue;
+    if (!Array.isArray(node)) {
+      const rec = node as Record<string, unknown>;
+      const types = rec["@type"];
+      if (typeof types === "string") {
+        typedNodes.push({ type: types, node: rec });
+      } else if (Array.isArray(types)) {
+        for (const type of types) {
+          if (typeof type === "string") typedNodes.push({ type, node: rec });
+        }
+      }
+    }
+    const values = Array.isArray(node) ? node : Object.values(node);
+    for (let i = values.length - 1; i >= 0; i--) pending.push(values[i]);
+  }
+  return typedNodes;
+}
+
+function schemaTypeSet(nodes: TypedSchemaNode[]): Set<string> {
+  return new Set(nodes.map(({ type }) => type));
+}
+
+async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolResult> {
+  const html = page.body;
+  const checks: WCheck[] = [];
+  const { blockCount, parsed, invalid } = readJsonLd(html);
   checks.push(
     mk(
       "JSON-LD present",
-      blocks.length > 0 ? "pass" : "fail",
-      blocks.length > 0 ? `${blocks.length} JSON-LD block${blocks.length === 1 ? "" : "s"} found on the page.` : "No JSON-LD structured data found — the page is invisible to rich results.",
+      blockCount > 0 ? "pass" : "fail",
+      blockCount > 0 ? `${blockCount} JSON-LD block${blockCount === 1 ? "" : "s"} found on the page.` : "No JSON-LD structured data found — the page is invisible to rich results.",
       3,
     ),
   );
-  if (blocks.length > 0) {
+  if (blockCount > 0) {
     checks.push(
       mk(
         "JSON-LD is valid JSON",
         invalid === 0 ? "pass" : "fail",
-        invalid === 0 ? "Every JSON-LD block parses as valid JSON." : `${invalid} of ${blocks.length} JSON-LD block(s) contain invalid JSON and will be ignored by Google.`,
+        invalid === 0 ? "Every JSON-LD block parses as valid JSON." : `${invalid} of ${blockCount} JSON-LD block(s) contain invalid JSON and will be ignored by Google.`,
         2,
       ),
     );
   }
-  // Collect typed nodes.
-  const typedNodes: { type: string; node: Record<string, unknown> }[] = [];
-  const walk = (node: unknown): void => {
-    if (Array.isArray(node)) return node.forEach(walk);
-    if (node && typeof node === "object") {
-      const rec = node as Record<string, unknown>;
-      const t = rec["@type"];
-      const types = typeof t === "string" ? [t] : Array.isArray(t) ? t.filter((x): x is string => typeof x === "string") : [];
-      for (const type of types) typedNodes.push({ type, node: rec });
-      Object.values(rec).forEach(walk);
-    }
-  };
-  parsed.forEach(walk);
-  const typeNames = [...new Set(typedNodes.map((n) => n.type))].sort();
+  const typedNodes = collectSchemaNodes(parsed);
+  const typeNames = [...schemaTypeSet(typedNodes)].sort();
   checks.push(
     mk(
       "Schema types found",
@@ -824,7 +1146,7 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
   const hasContext = parsed.some(
     (p) => p && typeof p === "object" && "@context" in (p as Record<string, unknown>),
   );
-  if (blocks.length > 0) {
+  if (blockCount > 0) {
     checks.push(
       mk("@context declared", hasContext ? "pass" : "warn", hasContext ? "Top-level @context is declared (schema.org)." : "No top-level @context found — nested @graph blocks may still carry it."),
     );
@@ -911,7 +1233,7 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
       );
     }
   }
-  const microdata = html.match(/itemtype\s*=\s*["'][^"']*schema\.org[^"']*["']/gi) ?? [];
+  const microdata = stripInertMarkup(html).match(/itemtype\s*=\s*["'][^"']*schema\.org[^"']*["']/gi) ?? [];
   checks.push(
     mk(
       "Microdata",
@@ -935,8 +1257,20 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
 /* ---------------- 3. Sitemap ---------------- */
 
 function extractLocs(xml: string): string[] {
+  // A <loc> may carry a namespace prefix (<sm:loc>), wrap its value in
+  // CDATA, or XML-escape it (&amp; -> &): all three are legal sitemap
+  // XML. Before this fix only a bare <loc>…</loc> was read, so a valid
+  // sitemap using any of them reported "0 URLs listed" — and an escaped
+  // URL was sampled literally (with "&amp;" in it) and reported dead.
+  // CDATA content is literal, so it is not entity-decoded; plain
+  // values are. Mirrors the BotView parse_sitemap() fix (issue #149).
   const out: string[] = [];
-  for (const m of xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)) out.push(m[1]);
+  for (const m of xml.matchAll(
+    /<(?:[\w.-]+:)?loc(?:\s[^>]*)?>(?:<!\[CDATA\[([\s\S]*?)\]\]>|([^<]*))<\/(?:[\w.-]+:)?loc>/gi,
+  )) {
+    const url = (m[1] ?? decodeHtmlEntities(m[2] ?? "")).trim();
+    if (url) out.push(url);
+  }
   return out;
 }
 
@@ -967,7 +1301,7 @@ async function analyzeSitemap(url: string, page: FetchResult): Promise<SeoToolRe
     return finish("sitemap", url, page, checks, "No sitemap could be fetched. Without one, search engines must discover every page by following links.");
   }
   const xml = sitemapRes.body;
-  const isIndex = /<sitemapindex/i.test(xml);
+  const isIndex = /<(?:[\w.-]+:)?sitemapindex(?:\s|>|\/)/i.test(xml);
   checks.push(
     mk("Sitemap format", "pass", isIndex ? "This is a sitemap index that points to child sitemaps." : "This is a standard URL sitemap (urlset)."),
   );
@@ -994,7 +1328,7 @@ async function analyzeSitemap(url: string, page: FetchResult): Promise<SeoToolRe
       2,
     ),
   );
-  const lastmodCount = (xml.match(/<lastmod>/gi) ?? []).length;
+  const lastmodCount = (xml.match(/<(?:[\w.-]+:)?lastmod>/gi) ?? []).length;
   checks.push(
     mk(
       "<lastmod> dates",
@@ -1057,9 +1391,10 @@ async function analyzeOnPage(url: string, page: FetchResult): Promise<SeoToolRes
       2,
     ),
   );
-  const h1s = tagContents(html, "h1");
-  const h2s = tagContents(html, "h2");
-  const h3s = tagContents(html, "h3");
+  const headingHtml = stripNonRenderedBlocks(html);
+  const h1s = tagContents(headingHtml, "h1");
+  const h2s = tagContents(headingHtml, "h2");
+  const h3s = tagContents(headingHtml, "h3");
   checks.push(
     mk("H1 count", h1s.length === 1 ? "pass" : h1s.length === 0 ? "fail" : "warn", `${h1s.length} H1 heading(s)${h1s[0] ? `: “${h1s[0]}”` : ""}.`, 2),
   );
@@ -1067,7 +1402,7 @@ async function analyzeOnPage(url: string, page: FetchResult): Promise<SeoToolRes
     mk("H2 / H3 structure", h2s.length >= 2 ? "pass" : h2s.length === 1 ? "warn" : "fail", `${h2s.length} H2 and ${h3s.length} H3 headings structure the page.`),
   );
   // Heading order: first heading on the page should be the H1.
-  const firstHeading = html.match(/<h([1-6])\b/i);
+  const firstHeading = headingHtml.match(/<h([1-6])\b/i);
   checks.push(
     mk(
       "Heading order",
@@ -1319,8 +1654,9 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
   checks.push(
     mk("Semantic HTML structure", semantic.length >= 3 ? "pass" : semantic.length > 0 ? "warn" : "fail", `Semantic landmarks found: ${semantic.map((s) => s.slice(1)).join(", ") || "none"}. Landmarks help machines segment and quote content.`),
   );
-  const h1s = tagContents(html, "h1");
-  const h2s = tagContents(html, "h2");
+  const headingHtml = stripNonRenderedBlocks(html);
+  const h1s = tagContents(headingHtml, "h1");
+  const h2s = tagContents(headingHtml, "h2");
   checks.push(
     mk(
       "Clear headings to quote",
@@ -1344,6 +1680,9 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
 }
 
 /* ---------------- 8. Image SEO ---------------- */
+
+/** An image over this many bytes fails the weight check (warn past 200 KB). */
+const IMAGE_WEIGHT_FAIL_BYTES = 500_000;
 
 async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolResult> {
   const images = collectImages(page.body, page.finalUrl);
@@ -1393,12 +1732,19 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
   // Fetch the actual files (competitor study, 2026-11-30): the audit
   // used to trust the markup alone, so a 404 image or a 2 MB hero
   // scored exactly like a healthy one. Up to 12 unique http(s) srcs.
+  // A file served without Content-Length (chunked, most CDNs and image
+  // proxies) is weighed by counting its bytes, up to just past the 500 KB
+  // fail line, without keeping them: the old 1 KB text read made every such
+  // image look 1 KB, so the weight check never fired on it (#203).
   const uniqueSrcs = [...new Set(images.map((i) => i.src))]
-    .filter((s) => /^https?:\/\//i.test(s))
+    .filter((s) => s.length > 0 && s !== page.finalUrl && /^https?:\/\//i.test(s))
     .slice(0, 12);
   if (uniqueSrcs.length > 0) {
     const fetched = await Promise.all(
-      uniqueSrcs.map(async (src) => ({ src, res: await fetchSafeOrNull(src, 1024) })),
+      uniqueSrcs.map(async (src) => ({
+        src,
+        res: await fetchSafeOrNull(src, IMAGE_WEIGHT_FAIL_BYTES, { measureOnly: true }),
+      })),
     );
     const broken = fetched.filter((f) => !f.res || f.res.status >= 400);
     checks.push(
@@ -1413,18 +1759,21 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
     );
     const sized = fetched
       .filter((f) => f.res && f.res.status < 400)
-      .map((f) => ({
-        src: f.src,
-        size: Number(f.res!.headers.get("content-length")) || Buffer.byteLength(f.res!.body),
-      }));
+      .map((f) => {
+        const declared = Number(f.res!.headers.get("content-length"));
+        const bytes = f.res!.bytes ?? 0;
+        // Reading stopped past the fail line, so the file is at least this big.
+        return { src: f.src, size: declared || bytes, capped: !declared && bytes > IMAGE_WEIGHT_FAIL_BYTES };
+      });
+    const kb = (s: { size: number; capped: boolean }) => `${Math.round(s.size / 1024)}${s.capped ? "+" : ""} KB`;
     const oversized = sized.filter((s) => s.size > 200_000);
     checks.push(
       mk(
         "Image file weight",
-        oversized.length === 0 ? "pass" : oversized.some((s) => s.size > 500_000) ? "fail" : "warn",
+        oversized.length === 0 ? "pass" : oversized.some((s) => s.size > IMAGE_WEIGHT_FAIL_BYTES) ? "fail" : "warn",
         oversized.length === 0
           ? `No sampled image exceeds 200 KB${sized.length ? ` (largest: ${Math.round(Math.max(...sized.map((s) => s.size)) / 1024)} KB)` : ""}.`
-          : `${oversized.length} sampled image(s) exceed 200 KB: ${oversized.slice(0, 3).map((s) => `${Math.round(s.size / 1024)} KB`).join(", ")} — oversized images are the top page-weight cause on most sites.`,
+          : `${oversized.length} sampled image(s) exceed 200 KB: ${oversized.slice(0, 3).map(kb).join(", ")} — oversized images are the top page-weight cause on most sites.`,
         2,
       ),
     );
@@ -1458,8 +1807,9 @@ export function collectLinks(html: string, finalUrl: string): LinkInfo[] {
   const out: LinkInfo[] = [];
   const origin = new URL(finalUrl).origin;
   const re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
+  while ((m = re.exec(renderedHtml))) {
     const tag = `<a${m[1]}>`;
     const href = attr(tag, "href");
     if (!href || href.startsWith("#") || /^(mailto|tel|javascript):/i.test(href)) continue;
@@ -1488,10 +1838,7 @@ async function analyzeLocal(url: string, page: FetchResult): Promise<SeoToolResu
   const checks: WCheck[] = [];
   const items: SeoResultItem[] = [];
   // Schema types on the page.
-  const types = new Set<string>();
-  for (const block of html.match(/<script[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) ?? []) {
-    for (const m of block.matchAll(/"@type"\s*:\s*"([^"]+)"/g)) types.add(m[1]);
-  }
+  const types = schemaTypeSet(collectSchemaNodes(readJsonLd(html).parsed));
   const localTypes = [...types].filter((t) => /LocalBusiness|Store|Restaurant|Dentist|Attorney|Plumber|Electrician|HVAC|ProfessionalService|MedicalBusiness|AutoRepair/i.test(t));
   checks.push(
     mk(
@@ -1738,10 +2085,7 @@ function buildProfile(label: string, page: FetchResult): PageProfile {
   const desc = getMeta(html, "description");
   const text = visibleText(html);
   const words = text ? text.split(/\s+/).filter(Boolean).length : 0;
-  const types = new Set<string>();
-  for (const block of html.match(/<script[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) ?? []) {
-    for (const m of block.matchAll(/"@type"\s*:\s*"([^"]+)"/g)) types.add(m[1]);
-  }
+  const types = schemaTypeSet(collectSchemaNodes(readJsonLd(html).parsed));
   const links = countLinks(html, page.finalUrl);
   const images = collectImages(html, page.finalUrl);
   const base = {
@@ -1752,8 +2096,8 @@ function buildProfile(label: string, page: FetchResult): PageProfile {
     titleLen: title?.length ?? 0,
     descLen: desc?.length ?? 0,
     words,
-    h1: tagContents(html, "h1").length,
-    h2: tagContents(html, "h2").length,
+    h1: tagContents(stripNonRenderedBlocks(html), "h1").length,
+    h2: tagContents(stripNonRenderedBlocks(html), "h2").length,
     schemaTypes: [...types].sort(),
     internal: links.internal,
     external: links.external,
@@ -1864,8 +2208,9 @@ async function analyzeBrief(keywordRaw: string, page: FetchResult | null, url: s
   if (page) {
     const html = page.body;
     const title = (getTitle(html) ?? "").toLowerCase();
-    const h1s = tagContents(html, "h1").map((h) => h.toLowerCase());
-    const h2s = tagContents(html, "h2").map((h) => h.toLowerCase());
+    const headingHtml = stripNonRenderedBlocks(html);
+    const h1s = tagContents(headingHtml, "h1").map((h) => h.toLowerCase());
+    const h2s = tagContents(headingHtml, "h2").map((h) => h.toLowerCase());
     const text = visibleText(html);
     currentWords = text ? text.split(/\s+/).filter(Boolean).length : 0;
     const occurrences = kw ? (text.toLowerCase().split(kw).length - 1) : 0;
@@ -1913,6 +2258,135 @@ async function analyzeBrief(keywordRaw: string, page: FetchResult | null, url: s
   return base;
 }
 
+/* ---------------- 19. Keyword traffic ---------------- */
+
+export type KeywordIntent = "informational" | "commercial" | "transactional" | "navigational" | "mixed";
+
+// Intent signal words, from the Keyword Research Agent playbook
+// (agents/SKILL.md): BOFU queries carry cost / price / best / vs /
+// near me / hire; question and guide words mark informational intent.
+const KEYWORD_INTENT_SIGNALS: { intent: KeywordIntent; words: string[] }[] = [
+  { intent: "informational", words: ["how", "what", "why", "when", "where", "guide", "guides", "tutorial", "tips", "examples", "meaning", "definition", "ideas", "steps"] },
+  { intent: "commercial", words: ["best", "top", "review", "reviews", "compare", "comparison", "vs", "versus", "alternative", "alternatives"] },
+  { intent: "transactional", words: ["buy", "price", "pricing", "cost", "costs", "cheap", "discount", "deal", "order", "hire", "quote", "near me"] },
+  { intent: "navigational", words: ["login", "sign in", "download", "official", "app"] },
+];
+
+/** The intent signal words a keyword contains, grouped by category. */
+export function keywordIntentSignals(keyword: string): { intent: KeywordIntent; words: string[] }[] {
+  const kw = ` ${keyword.toLowerCase().trim()} `;
+  return KEYWORD_INTENT_SIGNALS.map(({ intent, words }) => ({
+    intent,
+    words: words.filter((w) => kw.includes(` ${w} `)),
+  })).filter((s) => s.words.length > 0);
+}
+
+/** Search intent read from the keyword's wording alone — no volume data involved. */
+export function classifyKeywordIntent(keyword: string): KeywordIntent {
+  const found = keywordIntentSignals(keyword);
+  if (found.length === 0) return "informational";
+  if (found.length > 1) return "mixed";
+  return found[0].intent;
+}
+
+async function analyzeKeywordTraffic(keywordRaw: string, page: FetchResult | null, url: string): Promise<SeoToolResult> {
+  const keyword = keywordRaw.trim();
+  const kw = keyword.toLowerCase();
+  const cap = keyword.charAt(0).toUpperCase() + keyword.slice(1);
+  const words = keyword.split(/\s+/).filter(Boolean);
+  const intent = classifyKeywordIntent(keyword);
+  const signals = keywordIntentSignals(keyword);
+  const slug = kw.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const checks: WCheck[] = [];
+  checks.push(
+    mk(
+      "Keyword length",
+      words.length >= 2 && words.length <= 4 ? "pass" : "warn",
+      words.length === 1
+        ? `“${keyword}” is a single word — broad head terms are the hardest to rank for and the vaguest to write for. Add a qualifier (audience, place or problem) to make it targetable.`
+        : words.length <= 4
+          ? `“${keyword}” is ${words.length} words — a focused phrase a single page can own.`
+          : `“${keyword}” is ${words.length} words — very specific, so a page can match it exactly, but expect thin demand for the exact phrase; cover its shorter parent topic too.`,
+    ),
+  );
+  const looksLikeUrl = /https?:\/\/|www\./.test(keyword);
+  const badShape = keyword.length > 60 || looksLikeUrl || /[<>\/\\#?=]/.test(keyword);
+  checks.push(
+    mk(
+      "Keyword shape",
+      badShape ? "warn" : "pass",
+      keyword.length > 60
+        ? `The keyword is ${keyword.length} characters — over 60 is unlikely to be typed as one query; shorten it to the core phrase.`
+        : looksLikeUrl
+          ? "That looks like a URL, not a keyword — enter the phrase searchers type, without the domain."
+          : `“${keyword}” reads as a plain search phrase — no URL or markup characters to confuse matching.`,
+    ),
+  );
+  const intentDetail =
+    signals.length > 0
+      ? `Reads as ${intent} intent — signal word(s): ${signals.map((sg) => `${sg.intent} (${sg.words.join(", ")})`).join("; ")}. Match the page type to it: ${intent === "transactional" ? "a service or pricing page" : intent === "commercial" ? "a comparison or best-of page" : intent === "navigational" ? "the brand's own page" : intent === "mixed" ? "one clear page type — mixed signals mean searchers want different things" : "a guide that answers the question"}.`
+      : "No buying, comparison or question signal words — reads as a plain informational topic, so a guide that answers the question is the right page type.";
+  checks.push(mk("Search intent", "pass", intentDetail));
+  let currentWords = 0;
+  let occurrences = 0;
+  let density = "0";
+  if (page) {
+    const html = page.body;
+    const title = (getTitle(html) ?? "").toLowerCase();
+    const h1s = tagContents(html, "h1").map((h) => h.toLowerCase());
+    const h2s = tagContents(html, "h2").map((h) => h.toLowerCase());
+    const meta = (getMeta(html, "description") ?? "").toLowerCase();
+    const text = visibleText(html);
+    currentWords = text ? text.split(/\s+/).filter(Boolean).length : 0;
+    occurrences = kw ? text.toLowerCase().split(kw).length - 1 : 0;
+    density = currentWords ? ((occurrences / currentWords) * 100).toFixed(2) : "0";
+    const first100 = text.split(/\s+/).filter(Boolean).slice(0, 100).join(" ").toLowerCase();
+    checks.push(mk("Keyword in title", title.includes(kw) ? "pass" : "fail", title.includes(kw) ? `The title contains “${keyword}”.` : `The title does not contain “${keyword}” — a page cannot rank for a phrase its title never names.`, 2));
+    checks.push(mk("Keyword in H1", h1s.some((h) => h.includes(kw)) ? "pass" : "fail", h1s.some((h) => h.includes(kw)) ? "The H1 contains the keyword." : `No H1 contains “${keyword}” (H1s found: ${h1s.length}).`, 2));
+    checks.push(mk("Keyword in meta description", meta.includes(kw) ? "pass" : "warn", meta.includes(kw) ? "The meta description names the keyword — the snippet reads as relevant to the query." : "The meta description never names the keyword — the snippet will read as off-topic for this query."));
+    const slugInUrl = slug !== "" && page.finalUrl.toLowerCase().includes(slug);
+    checks.push(mk("Keyword in URL", slugInUrl ? "pass" : "warn", slugInUrl ? `The page URL contains the keyword slug “${slug}”.` : `The page URL does not contain “${slug}” — a keyword-bearing slug is a small, durable ranking signal.`));
+    checks.push(mk("Keyword in H2s", h2s.some((h) => h.includes(kw)) ? "pass" : "warn", h2s.some((h) => h.includes(kw)) ? "At least one H2 contains the keyword." : "No H2 mentions the keyword — weave it into 2–3 section headings naturally."));
+    checks.push(mk("Keyword in first 100 words", first100.includes(kw) ? "pass" : "warn", first100.includes(kw) ? "The keyword appears in the first 100 words — readers and crawlers meet it immediately." : "The keyword never appears in the first 100 words — open with the topic instead of burying it."));
+    checks.push(
+      mk("Keyword density", occurrences > 0 && Number(density) <= 2.5 ? "pass" : occurrences === 0 ? "fail" : "warn", `“${keyword}” appears ${occurrences} time(s) in ${currentWords.toLocaleString()} words (${density}% density). 0.5–2% is a natural range; never stuff.`),
+    );
+    checks.push(
+      mk("Current word count", currentWords >= 800 ? "pass" : currentWords >= 300 ? "warn" : "fail", `The page has ${currentWords.toLocaleString()} words. Thin pages rarely win a contested keyword — depth is how you out-cover the pages already ranking.`),
+    );
+  } else {
+    checks.push(mk("Mode", "warn", "Keyword-only check — no URL was provided, so no live ranking signals were measured. Add your page URL to check the keyword against your live page."));
+  }
+  const items: SeoResultItem[] = [
+    { label: "Target keyword", value: keyword },
+    { label: "Detected intent", value: signals.length > 0 ? `${intent} (${signals.map((sg) => sg.words.join(", ")).join(", ")})` : `${intent} (no signal words)` },
+    { label: "Keyword length", value: `${words.length} word(s), ${keyword.length} characters` },
+    { label: "Suggested title", value: `${cap}: The Complete Guide` },
+    { label: "Suggested H1", value: cap },
+    { label: "Search volume", value: "Not reported — this repo has no keyword-volume API, and figures are never guessed. Judge demand by intent and specificity, then verify in Search Console." },
+  ];
+  if (page) {
+    items.push({ label: "Occurrences on page", value: `${occurrences} in ${currentWords.toLocaleString()} words (${density}% density)` });
+  }
+  const base: SeoToolResult = {
+    tool: "keyword-traffic",
+    url: url || keyword,
+    finalUrl: page ? page.finalUrl : "",
+    fetchedAt: new Date().toISOString(),
+    score: 0,
+    checks: [],
+    summary: page
+      ? `“${keyword}” (${intent} intent): ${occurrences} mention(s) across ${currentWords.toLocaleString()} words (${density}% density) — ${failCount(checks) === 0 ? "the page is set up for this keyword." : `${failCount(checks)} check(s) need work — see below.`}`
+      : `“${keyword}” reads as ${intent} intent. No URL was provided, so this is a keyword-only read — add your page URL for the live ranking-signal checks.`,
+    items,
+  };
+  const max = checks.reduce((s, c) => s + c.weight, 0);
+  const got = checks.reduce((s, c) => s + c.weight * c.earned, 0);
+  base.score = max ? Math.round((got / max) * 100) : 70;
+  base.checks = checks.map(({ label, status, detail }) => ({ label, status, detail }));
+  return base;
+}
+
 /* ---------------- dispatcher ---------------- */
 
 export interface SeoCheckInput {
@@ -1928,11 +2402,16 @@ export interface HeadingInfo {
   text: string;
 }
 
+function stripNonRenderedBlocks(html: string): string {
+  return html.replace(/<!--[\s\S]*?-->|<(script|style|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ");
+}
+
 export function collectHeadings(html: string): HeadingInfo[] {
+  const headingHtml = stripNonRenderedBlocks(html);
   const out: HeadingInfo[] = [];
   const re = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
+  while ((m = re.exec(headingHtml))) {
     out.push({ level: Number(m[1]), text: stripTags(m[2]).replace(/\s+/g, " ").trim() });
   }
   return out;
@@ -2018,6 +2497,112 @@ export function extractVisibleText(html: string): string {
     .trim();
 }
 
+const HTML_ENTITY_CHARS: Record<string, string> = {
+  nbsp: " ",
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  agrave: "à",
+  aacute: "á",
+  acirc: "â",
+  atilde: "ã",
+  auml: "ä",
+  aring: "å",
+  aelig: "æ",
+  ccedil: "ç",
+  egrave: "è",
+  eacute: "é",
+  ecirc: "ê",
+  euml: "ë",
+  igrave: "ì",
+  iacute: "í",
+  icirc: "î",
+  iuml: "ï",
+  ntilde: "ñ",
+  ograve: "ò",
+  oacute: "ó",
+  ocirc: "ô",
+  otilde: "õ",
+  ouml: "ö",
+  oslash: "ø",
+  ugrave: "ù",
+  uacute: "ú",
+  ucirc: "û",
+  uuml: "ü",
+  yacute: "ý",
+  yuml: "ÿ",
+  szlig: "ß",
+};
+
+function decodeHtmlEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (entity, body: string) => {
+    if (body.startsWith("#")) {
+      const code = body[1].toLowerCase() === "x" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+    }
+    const key = body.toLowerCase();
+    const decoded = Object.prototype.hasOwnProperty.call(HTML_ENTITY_CHARS, key) ? HTML_ENTITY_CHARS[key] : undefined;
+    if (!decoded) return entity;
+    return body[0] === body[0].toUpperCase() ? decoded.toUpperCase() : decoded;
+  });
+}
+
+const ENGLISH_STOPWORDS = new Set(["the", "and", "of", "to", "in", "is", "for", "with", "on", "that", "this", "are", "as", "by", "an", "be", "or", "it", "i", "a", "we", "you", "my", "our", "your", "at", "am"]);
+const NON_ENGLISH_STOPWORDS: Record<string, string[]> = {
+  es: ["el", "la", "los", "las", "de", "que", "y", "en", "un", "una", "es", "para", "con", "por", "del"],
+  id: ["dan", "yang", "di", "ini", "itu", "dengan", "untuk", "adalah", "dari", "pada", "tidak", "akan", "juga"],
+  pt: ["o", "a", "os", "as", "de", "que", "e", "em", "um", "uma", "para", "com", "por", "do", "da"],
+  fr: ["le", "la", "les", "de", "des", "et", "est", "pour", "avec", "dans", "que", "qui", "une", "du"],
+  de: ["der", "die", "das", "und", "ist", "für", "mit", "den", "von", "zu", "im", "ein", "eine", "nicht"],
+  nl: ["de", "het", "een", "en", "van", "ik", "te", "dat", "die", "in", "is", "op", "met", "voor"],
+  it: ["il", "lo", "la", "i", "gli", "le", "di", "che", "e", "in", "un", "una", "per", "con", "del"],
+};
+
+export function detectNonEnglishText(text: string, lang?: string | null): boolean {
+  const primaryLang = lang?.trim().toLowerCase().split(/[-_]/)[0];
+  if (primaryLang && primaryLang !== "en") return true;
+  const decoded = decodeHtmlEntities(text).normalize("NFC");
+  const letters = decoded.match(/\p{L}/gu) ?? [];
+  if (!letters.length) return false;
+  const nonLatin = letters.filter((ch) => !/\p{Script=Latin}/u.test(ch)).length;
+  if (nonLatin / letters.length >= 0.1) return true;
+  const words = decoded.toLowerCase().match(/\p{L}+/gu) ?? [];
+  const englishHits = words.filter((w) => ENGLISH_STOPWORDS.has(w)).length;
+  const nonEnglishScores = Object.values(NON_ENGLISH_STOPWORDS).map((stopwords) => {
+    const hits = words.filter((w) => stopwords.includes(w));
+    return { hits: hits.length, distinct: new Set(hits).size };
+  });
+  const bestNonEnglishHits = Math.max(...nonEnglishScores.map((s) => s.hits));
+  const accented = letters.filter((ch) => /[\u00C0-\u024F\u1E00-\u1EFF]/.test(ch)).length;
+  if (accented >= 2 && accented / letters.length >= 0.02) {
+    return !(englishHits >= 2 && englishHits > bestNonEnglishHits);
+  }
+  if (words.length < 8) return false;
+  // All stopword thresholds must be met by one language: taking the max
+  // hits and max distinct count independently would let two languages
+  // combine to pass (e.g. Italian "per" x3 plus Dutch "die"/"is").
+  return nonEnglishScores.some(
+    (s) => s.hits >= 3 && s.distinct >= 2 && s.hits / words.length >= 0.08 && s.hits > englishHits,
+  );
+}
+
+export function extractPageLanguage(html: string): string | null {
+  const htmlTag = html.match(/<html\b[^>]*>/i)?.[0];
+  const lang = htmlTag ? attr(htmlTag, "lang") ?? attr(htmlTag, "xml:lang") : null;
+  if (lang) return lang;
+  const metaRe = /<meta\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = metaRe.exec(html))) {
+    const name = (attr(m[0], "name") ?? attr(m[0], "http-equiv") ?? "").toLowerCase();
+    if (name === "language" || name === "content-language") {
+      return attr(m[0], "content");
+    }
+  }
+  return null;
+}
+
 export function countSyllables(word: string): number {
   const w = word.toLowerCase().replace(/[^a-z]/g, "");
   if (!w) return 0;
@@ -2033,9 +2618,10 @@ export interface ReadabilityStats {
   flesch: number;
   grade: number;
   avgSentenceWords: number;
+  nonEnglish: boolean;
 }
 
-export function readabilityStats(text: string): ReadabilityStats {
+export function readabilityStats(text: string, lang?: string | null): ReadabilityStats {
   const words = text.split(/\s+/).filter(Boolean);
   const sentences = Math.max(
     1,
@@ -2052,11 +2638,12 @@ export function readabilityStats(text: string): ReadabilityStats {
     flesch: Math.round(flesch),
     grade: Math.round(grade * 10) / 10,
     avgSentenceWords: n ? Math.round((n / sentences) * 10) / 10 : 0,
+    nonEnglish: detectNonEnglishText(text, lang),
   };
 }
 
 async function analyzeReadability(url: string, page: FetchResult): Promise<SeoToolResult> {
-  const stats = readabilityStats(extractVisibleText(page.body));
+  const stats = readabilityStats(extractVisibleText(page.body), extractPageLanguage(page.body));
   const checks: WCheck[] = [];
   checks.push(
     mk(
@@ -2074,6 +2661,16 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
       3,
     ),
   );
+  if (stats.nonEnglish) {
+    checks.push(
+      mk(
+        "Language calibration",
+        "warn",
+        "Non-English text detected. Flesch and grade are English-calibrated, so treat them as directional only.",
+        0,
+      ),
+    );
+  }
   checks.push(
     mk(
       "Sentence length",
@@ -2096,12 +2693,16 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
     { label: "Grade level", value: String(stats.grade), status: stats.grade <= 9 ? "pass" : stats.grade <= 12 ? "warn" : "fail" },
     { label: "Avg words / sentence", value: String(stats.avgSentenceWords), status: stats.avgSentenceWords <= 20 ? "pass" : "warn" },
   ];
+  if (stats.nonEnglish) {
+    items.push({ label: "Language calibration", value: "English-calibrated", status: "warn" });
+  }
+  const languageNote = stats.nonEnglish ? " English-calibrated score; non-English text detected." : "";
   return finish(
     "readability",
     url,
     page,
     checks,
-    `Readability: Flesch ${stats.flesch}/100, grade ${stats.grade}, ${stats.avgSentenceWords} words per sentence over ${stats.words} words.`,
+    `Readability: Flesch ${stats.flesch}/100, grade ${stats.grade}, ${stats.avgSentenceWords} words per sentence over ${stats.words} words.${languageNote}`,
     { items },
   );
 }
@@ -2109,14 +2710,15 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
 /* ---------------- 16. SERP preview ---------------- */
 
 export function extractTitle(html: string): string | null {
-  const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const m = stripNonRenderedBlocks(html).match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   return m ? stripTags(m[1]).replace(/\s+/g, " ").trim() || null : null;
 }
 
 export function extractMetaDescription(html: string): string | null {
   const re = /<meta\b[^>]*>/gi;
+  const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
+  while ((m = re.exec(renderedHtml))) {
     if ((attr(m[0], "name") ?? "").toLowerCase() === "description") {
       const content = attr(m[0], "content");
       return content ? content.trim() || null : null;
@@ -2125,16 +2727,60 @@ export function extractMetaDescription(html: string): string | null {
   return null;
 }
 
-/** Rough Arial pixel width of a Google title/description string. */
-export function estimatePixelWidth(text: string): number {
+/**
+ * Pixel width of one character at 20px Arial — the Google SERP title size.
+ *
+ * Calibrated 2026-12-01 (fixes #74) against real headless-Chrome layout
+ * widths (20px Arial, sans-serif; Liberation Sans metrics on Linux) for a
+ * 49-title corpus plus per-character measurements. The old 4-class table
+ * (4/7/9/12px) underestimated real titles by ~30% — e.g. a 60-char title
+ * measured 569px in Chrome while the old table said 387px. The classes
+ * below are the measured per-character widths at 20px; ranges cover the
+ * scripts the class table does not list. Corpus error after the refit:
+ * mean 0.5%, max 3.3%, and the 580/640px truncation verdict agrees with
+ * Chrome on all 49 titles.
+ *
+ * Known limits: Arabic is cursive, so per-character widths do not apply —
+ * Arabic text uses a contextual 9.0px average measured on real titles.
+ * Isolated Cyrillic glyphs vary (e.g. isolated ж is 13.4px) but average
+ * 10.8px in running text, which is what the range uses.
+ */
+function charPixelWidth(ch: string): number {
+  if ("'ijl\u2019\u2018".includes(ch)) return 4.4;
+  if (" !,./:;[\\]tf|I".includes(ch)) return 5.5;
+  if ("()-`r{}\u201c\u201d\u00b7".includes(ch)) return 6.7;
+  if ("\"*\u2022\u00b0".includes(ch)) return 7.5;
+  if ("^Jcksvxyz\u00e7".includes(ch)) return 10;
+  if ("abdeghnopqu0123456789#$?_~\u2013\u20ac\u00a3\u00a5\u00a7\u00e9\u00fc\u00f1\u03b1\u00f7".includes(ch)) return 11.1;
+  if ("+<=>\u00d7".includes(ch)) return 11.7;
+  if ("FTZ\u00df\u00f8".includes(ch)) return 12.3;
+  if ("ABEKPSVXY&".includes(ch)) return 13.3;
+  if ("CDHNRUw\u03a9\u00a9\u00ae".includes(ch)) return 14.5;
+  if ("GOQ".includes(ch)) return 15.6;
+  if ("mM\u2713".includes(ch)) return 16.7;
+  if ("W\u0416%".includes(ch)) return 18.7;
+  if ("@\u2014\u2026\u2122\u2192".includes(ch)) return 20.1;
+  const cp = ch.codePointAt(0) ?? 0;
+  if (cp >= 0x4e00 && cp <= 0x9fff) return 20; // CJK ideographs: 1em
+  if (cp >= 0x3040 && cp <= 0x30ff) return 20; // hiragana / katakana
+  if (cp >= 0xac00 && cp <= 0xd7a3) return 18.5; // hangul syllables
+  if (cp >= 0x1f000 && cp <= 0x1faff) return 25; // emoji
+  if (cp >= 0x0600 && cp <= 0x06ff) return 9; // Arabic, contextual average
+  if ((cp >= 0x0430 && cp <= 0x044f) || cp === 0x0451) return 10.8; // Cyrillic lowercase
+  if ((cp >= 0x0410 && cp <= 0x042f) || cp === 0x0401) return 13.4; // Cyrillic uppercase
+  return 11.1; // most lowercase letters, digits and Latin-1 letters
+}
+
+/**
+ * Estimated pixel width of a Google title/description string.
+ * `fontSize` scales the 20px table linearly (verified: 14px widths are
+ * exactly 0.70x the 20px widths) — descriptions render at 14px, so they
+ * are measured with fontSize 14.
+ */
+export function estimatePixelWidth(text: string, fontSize = 20): number {
   let w = 0;
-  for (const ch of text) {
-    if ("iljtf.,:;'!| ".includes(ch)) w += 4;
-    else if ("mwMW".includes(ch)) w += 12;
-    else if (ch >= "A" && ch <= "Z") w += 9;
-    else w += 7;
-  }
-  return Math.round(w);
+  for (const ch of text) w += charPixelWidth(ch);
+  return Math.round((w * fontSize) / 20);
 }
 
 async function analyzeSerpPreview(url: string, page: FetchResult): Promise<SeoToolResult> {
@@ -2152,7 +2798,7 @@ async function analyzeSerpPreview(url: string, page: FetchResult): Promise<SeoTo
       3,
     ),
   );
-  const descPx = desc ? estimatePixelWidth(desc) : 0;
+  const descPx = desc ? estimatePixelWidth(desc, 14) : 0; // descriptions render at 14px, not 20px
   checks.push(
     mk(
       "Description fits and sells the click",
@@ -2212,6 +2858,156 @@ export function collectSecurityHeaders(headers: Headers): SecurityHeaderInfo[] {
   return SECURITY_HEADER_NAMES.map((name) => ({ name, value: headers.get(name) }));
 }
 
+export interface CspGrade {
+  label: string;
+  status: SeoCheckStatus;
+  detail: string;
+  weight: number;
+}
+
+/** Source-list directives whose values are hosts or URLs (CSP3). */
+const CSP_SOURCE_LIST_DIRECTIVES = new Set([
+  "default-src",
+  "script-src",
+  "script-src-elem",
+  "script-src-attr",
+  "style-src",
+  "style-src-elem",
+  "style-src-attr",
+  "img-src",
+  "media-src",
+  "font-src",
+  "connect-src",
+  "worker-src",
+  "frame-src",
+  "child-src",
+  "object-src",
+  "base-uri",
+  "form-action",
+  "manifest-src",
+  "prefetch-src",
+  "frame-ancestors",
+  "navigate-to",
+]);
+
+/** True for a source that allows a broad set of hosts: `*`, a bare scheme (`https:`), or a wildcard host (`https://*.example.com`). */
+function isBroadCspSource(source: string): boolean {
+  return source.includes("*") || /^[a-z][a-z0-9+.-]*:$/.test(source);
+}
+
+/** Parse a Content-Security-Policy value into directive -> sources. */
+function parseContentSecurityPolicy(csp: string): Map<string, string[]> {
+  const directives = new Map<string, string[]>();
+  for (const part of csp.split(";")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const name = tokens[0].toLowerCase();
+    // Browsers ignore later occurrences of a repeated directive.
+    if (directives.has(name)) continue;
+    directives.set(name, tokens.slice(1).map((s) => s.toLowerCase()));
+  }
+  return directives;
+}
+
+/**
+ * Grade a Content-Security-Policy beyond presence (issue #76): a policy of
+ * `default-src * 'unsafe-inline' 'unsafe-eval'` is barely better than none.
+ * Pure helper — covered by unit tests in new-tools.test.ts. Returns no
+ * checks when there is no policy; the presence check already warns then.
+ */
+export function gradeContentSecurityPolicy(csp: string | null, isHttps: boolean): CspGrade[] {
+  if (!csp) return [];
+  const dirs = parseContentSecurityPolicy(csp);
+  // Effective script sources: script-src-elem / script-src-attr fall back to
+  // script-src, then default-src, per the CSP spec. An absent script-src and
+  // default-src leaves scripts unrestricted; an explicitly empty script-src
+  // (`script-src;`) blocks them.
+  const scriptSrc = dirs.get("script-src");
+  const defaultSrc = dirs.get("default-src");
+  const scriptRestricted = scriptSrc !== undefined || defaultSrc !== undefined;
+  const elemSrc = dirs.get("script-src-elem") ?? scriptSrc ?? defaultSrc ?? [];
+  const attrSrc = dirs.get("script-src-attr") ?? scriptSrc ?? defaultSrc ?? [];
+  const scriptSources = [...new Set([...elemSrc, ...attrSrc])];
+  const grades: CspGrade[] = [];
+  // Browsers ignore 'unsafe-inline' when a nonce or hash is present in the
+  // same source list; 'unsafe-eval' is never ignored.
+  const hasNonceOrHash = scriptSources.some(
+    (s) =>
+      s.startsWith("'nonce-") ||
+      s.startsWith("'sha256-") ||
+      s.startsWith("'sha384-") ||
+      s.startsWith("'sha512-"),
+  );
+  const unsafe = scriptSources.filter(
+    (s) => s === "'unsafe-eval'" || (s === "'unsafe-inline'" && !hasNonceOrHash),
+  );
+  grades.push({
+    label: "CSP: no unsafe-inline / unsafe-eval",
+    status: !scriptRestricted || unsafe.length ? "fail" : "pass",
+    detail: !scriptRestricted
+      ? "No script-src or default-src — scripts are unrestricted."
+      : unsafe.length
+        ? `Script sources allow ${[...new Set(unsafe)].join(" and ")} — inline scripts and eval defeat most of what a CSP buys.`
+        : "Script sources allow neither 'unsafe-inline' nor 'unsafe-eval'.",
+    weight: 2,
+  });
+  // Broad sources in any source-list directive, not just script-src.
+  const broadByDirective = [...dirs.entries()]
+    .filter(([name]) => CSP_SOURCE_LIST_DIRECTIVES.has(name))
+    .map(([name, sources]) => ({ name, broad: [...new Set(sources.filter(isBroadCspSource))] }))
+    .filter((d) => d.broad.length > 0);
+  grades.push({
+    label: "CSP: no wildcard sources",
+    status: !scriptRestricted || broadByDirective.length ? "warn" : "pass",
+    detail: !scriptRestricted
+      ? "No script-src or default-src — scripts are unrestricted."
+      : broadByDirective.length
+        ? `${broadByDirective.map((d) => `${d.name} allows ${d.broad.join(", ")}`).join("; ")} — broad sources barely constrain what may load.`
+        : "Source lists name explicit hosts (or 'self' / 'none').",
+    weight: 1,
+  });
+  const missing = ["object-src", "base-uri"].filter((d) => !dirs.has(d));
+  const permissive = (["object-src", "base-uri"] as const)
+    .map((d) => ({ name: d, broad: [...new Set((dirs.get(d) ?? []).filter(isBroadCspSource))] }))
+    .filter((d) => d.broad.length > 0);
+  grades.push({
+    label: "CSP: object-src and base-uri set",
+    status: missing.length || permissive.length ? "warn" : "pass",
+    detail: missing.length
+      ? `Missing ${missing.join(" and ")} — plugins can load and <base> can be hijacked to redirect relative URLs.`
+      : permissive.length
+        ? `${permissive.map((d) => `${d.name} allows ${d.broad.join(", ")}`).join("; ")} — permissive values barely restrict plugins or <base>.`
+        : "object-src and base-uri are both set.",
+    weight: 1,
+  });
+  // Only source-list directives carry content; report-uri / report-to are
+  // destinations, so an http: reporting URL is not a downgrade risk.
+  const httpSources = [...dirs.entries()]
+    .filter(([name]) => CSP_SOURCE_LIST_DIRECTIVES.has(name))
+    .flatMap(([, sources]) => sources)
+    .filter((s) => s === "http:" || s.startsWith("http://"));
+  grades.push({
+    label: "CSP: no insecure http: sources",
+    status: isHttps && httpSources.length ? "fail" : "pass",
+    detail:
+      isHttps && httpSources.length
+        ? `Policy allows ${[...new Set(httpSources)].join(", ")} on an HTTPS page — active content can be downgraded to HTTP.`
+        : "No http: sources to downgrade this page.",
+    weight: 1,
+  });
+  // data: URLs in script sources can carry attacker-supplied scripts.
+  const allowsDataScript = scriptSources.includes("data:");
+  grades.push({
+    label: "CSP: no data: script sources",
+    status: allowsDataScript ? "fail" : "pass",
+    detail: allowsDataScript
+      ? "Script sources allow data: — attacker-supplied data URLs can run as scripts."
+      : "Script sources do not allow data: URLs.",
+    weight: 2,
+  });
+  return grades;
+}
+
 async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<SeoToolResult> {
   const found = new Map(collectSecurityHeaders(page.headers).map((h) => [h.name, h.value]));
   const checks: WCheck[] = [];
@@ -2237,6 +3033,9 @@ async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<S
       2,
     ),
   );
+  for (const grade of gradeContentSecurityPolicy(csp ?? null, isHttps)) {
+    checks.push(mk(grade.label, grade.status, grade.detail, grade.weight));
+  }
   const xcto = (found.get("x-content-type-options") ?? "").toLowerCase();
   checks.push(
     mk(
@@ -2386,11 +3185,11 @@ function baseResult(tool: SeoToolId, url: string): SeoToolResult {
 }
 
 export async function runSeoCheck(tool: SeoToolId, input: SeoCheckInput): Promise<SeoToolResult> {
-  // Content brief: keyword-driven, URL optional.
-  if (tool === "brief") {
+  // Keyword-driven tools: brief and keyword-traffic take a keyword, URL optional.
+  if (tool === "brief" || tool === "keyword-traffic") {
     const keyword = (input.keyword ?? "").trim();
     if (!keyword) {
-      return { ...baseResult(tool, ""), error: "Enter a keyword to build a brief for." };
+      return { ...baseResult(tool, ""), error: tool === "brief" ? "Enter a keyword to build a brief for." : "Enter a keyword to check traffic signals for." };
     }
     let page: FetchResult | null = null;
     const rawUrl = (input.url ?? "").trim();
@@ -2403,10 +3202,10 @@ export async function runSeoCheck(tool: SeoToolId, input: SeoCheckInput): Promis
         return { ...baseResult(tool, target), error: e instanceof SeoFetchError ? e.message : "Could not fetch that URL." };
       }
       if (page.status >= 400) {
-        return { ...baseResult(tool, target), error: `That URL returned HTTP ${page.status} — a brief needs a live page to analyse.` };
+        return { ...baseResult(tool, target), error: `That URL returned HTTP ${page.status} — ${tool === "brief" ? "a brief" : "a traffic check"} needs a live page to analyse.` };
       }
     }
-    return analyzeBrief(keyword, page, rawUrl);
+    return tool === "brief" ? analyzeBrief(keyword, page, rawUrl) : analyzeKeywordTraffic(keyword, page, rawUrl);
   }
 
   const rawUrl = (input.url ?? "").trim();
