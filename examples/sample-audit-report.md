@@ -51,8 +51,14 @@ AI-crawler access was verified against `robots.txt` (HTTP 200), which
 explicitly welcomes GPTBot, OAI-SearchBot, ChatGPT-User, ClaudeBot,
 Claude-Web, anthropic-ai and PerplexityBot, while keeping the same private
 paths (`/admin/`, `/api/`, …) off-limits for every bot. All 8 crawlers
-BotView checks — GPTBot, ChatGPT-User, ClaudeBot, Claude-Web,
-PerplexityBot, Google-Extended, CCBot, Bytespider — came back allowed.
+BotView checked at the time of this run (2026-11-30) — GPTBot, ChatGPT-User,
+ClaudeBot, Claude-Web, PerplexityBot, Google-Extended, CCBot, Bytespider —
+came back allowed.
+
+> **Note:** since 2026-12-01 BotView checks 10 crawlers: Claude-Web was
+> retired by Anthropic, and OAI-SearchBot, Claude-SearchBot and
+> Meta-ExternalAgent were added (see `AI_BOTS` in `tools/botview.py`).
+> This run predates that change, so a re-run will check the new list.
 
 ## Findings by severity
 
@@ -88,7 +94,7 @@ Month 2 — a Medium finding never sits in the Weeks 2–3 high-impact phase.
 
 - **Week 1 — critical:** nothing to do. No critical findings in this run.
 - **Weeks 2–3 — high impact:** nothing to do. No high findings in this
-  run. While at it, run the full 13-tool suite once so the next report
+  run. While at it, run the full 18-tool suite once so the next report
   covers on-page, schema and images too, not just AI visibility.
 - **Month 2 — content & authority:** no content, authority or
   medium/low-severity findings came out of this BotView-only run; use the
