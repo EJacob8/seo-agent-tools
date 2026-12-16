@@ -2729,6 +2729,156 @@ export function collectSecurityHeaders(headers: Headers): SecurityHeaderInfo[] {
   return SECURITY_HEADER_NAMES.map((name) => ({ name, value: headers.get(name) }));
 }
 
+export interface CspGrade {
+  label: string;
+  status: SeoCheckStatus;
+  detail: string;
+  weight: number;
+}
+
+/** Source-list directives whose values are hosts or URLs (CSP3). */
+const CSP_SOURCE_LIST_DIRECTIVES = new Set([
+  "default-src",
+  "script-src",
+  "script-src-elem",
+  "script-src-attr",
+  "style-src",
+  "style-src-elem",
+  "style-src-attr",
+  "img-src",
+  "media-src",
+  "font-src",
+  "connect-src",
+  "worker-src",
+  "frame-src",
+  "child-src",
+  "object-src",
+  "base-uri",
+  "form-action",
+  "manifest-src",
+  "prefetch-src",
+  "frame-ancestors",
+  "navigate-to",
+]);
+
+/** True for a source that allows a broad set of hosts: `*`, a bare scheme (`https:`), or a wildcard host (`https://*.example.com`). */
+function isBroadCspSource(source: string): boolean {
+  return source.includes("*") || /^[a-z][a-z0-9+.-]*:$/.test(source);
+}
+
+/** Parse a Content-Security-Policy value into directive -> sources. */
+function parseContentSecurityPolicy(csp: string): Map<string, string[]> {
+  const directives = new Map<string, string[]>();
+  for (const part of csp.split(";")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const name = tokens[0].toLowerCase();
+    // Browsers ignore later occurrences of a repeated directive.
+    if (directives.has(name)) continue;
+    directives.set(name, tokens.slice(1).map((s) => s.toLowerCase()));
+  }
+  return directives;
+}
+
+/**
+ * Grade a Content-Security-Policy beyond presence (issue #76): a policy of
+ * `default-src * 'unsafe-inline' 'unsafe-eval'` is barely better than none.
+ * Pure helper — covered by unit tests in new-tools.test.ts. Returns no
+ * checks when there is no policy; the presence check already warns then.
+ */
+export function gradeContentSecurityPolicy(csp: string | null, isHttps: boolean): CspGrade[] {
+  if (!csp) return [];
+  const dirs = parseContentSecurityPolicy(csp);
+  // Effective script sources: script-src-elem / script-src-attr fall back to
+  // script-src, then default-src, per the CSP spec. An absent script-src and
+  // default-src leaves scripts unrestricted; an explicitly empty script-src
+  // (`script-src;`) blocks them.
+  const scriptSrc = dirs.get("script-src");
+  const defaultSrc = dirs.get("default-src");
+  const scriptRestricted = scriptSrc !== undefined || defaultSrc !== undefined;
+  const elemSrc = dirs.get("script-src-elem") ?? scriptSrc ?? defaultSrc ?? [];
+  const attrSrc = dirs.get("script-src-attr") ?? scriptSrc ?? defaultSrc ?? [];
+  const scriptSources = [...new Set([...elemSrc, ...attrSrc])];
+  const grades: CspGrade[] = [];
+  // Browsers ignore 'unsafe-inline' when a nonce or hash is present in the
+  // same source list; 'unsafe-eval' is never ignored.
+  const hasNonceOrHash = scriptSources.some(
+    (s) =>
+      s.startsWith("'nonce-") ||
+      s.startsWith("'sha256-") ||
+      s.startsWith("'sha384-") ||
+      s.startsWith("'sha512-"),
+  );
+  const unsafe = scriptSources.filter(
+    (s) => s === "'unsafe-eval'" || (s === "'unsafe-inline'" && !hasNonceOrHash),
+  );
+  grades.push({
+    label: "CSP: no unsafe-inline / unsafe-eval",
+    status: !scriptRestricted || unsafe.length ? "fail" : "pass",
+    detail: !scriptRestricted
+      ? "No script-src or default-src — scripts are unrestricted."
+      : unsafe.length
+        ? `Script sources allow ${[...new Set(unsafe)].join(" and ")} — inline scripts and eval defeat most of what a CSP buys.`
+        : "Script sources allow neither 'unsafe-inline' nor 'unsafe-eval'.",
+    weight: 2,
+  });
+  // Broad sources in any source-list directive, not just script-src.
+  const broadByDirective = [...dirs.entries()]
+    .filter(([name]) => CSP_SOURCE_LIST_DIRECTIVES.has(name))
+    .map(([name, sources]) => ({ name, broad: [...new Set(sources.filter(isBroadCspSource))] }))
+    .filter((d) => d.broad.length > 0);
+  grades.push({
+    label: "CSP: no wildcard sources",
+    status: !scriptRestricted || broadByDirective.length ? "warn" : "pass",
+    detail: !scriptRestricted
+      ? "No script-src or default-src — scripts are unrestricted."
+      : broadByDirective.length
+        ? `${broadByDirective.map((d) => `${d.name} allows ${d.broad.join(", ")}`).join("; ")} — broad sources barely constrain what may load.`
+        : "Source lists name explicit hosts (or 'self' / 'none').",
+    weight: 1,
+  });
+  const missing = ["object-src", "base-uri"].filter((d) => !dirs.has(d));
+  const permissive = (["object-src", "base-uri"] as const)
+    .map((d) => ({ name: d, broad: [...new Set((dirs.get(d) ?? []).filter(isBroadCspSource))] }))
+    .filter((d) => d.broad.length > 0);
+  grades.push({
+    label: "CSP: object-src and base-uri set",
+    status: missing.length || permissive.length ? "warn" : "pass",
+    detail: missing.length
+      ? `Missing ${missing.join(" and ")} — plugins can load and <base> can be hijacked to redirect relative URLs.`
+      : permissive.length
+        ? `${permissive.map((d) => `${d.name} allows ${d.broad.join(", ")}`).join("; ")} — permissive values barely restrict plugins or <base>.`
+        : "object-src and base-uri are both set.",
+    weight: 1,
+  });
+  // Only source-list directives carry content; report-uri / report-to are
+  // destinations, so an http: reporting URL is not a downgrade risk.
+  const httpSources = [...dirs.entries()]
+    .filter(([name]) => CSP_SOURCE_LIST_DIRECTIVES.has(name))
+    .flatMap(([, sources]) => sources)
+    .filter((s) => s === "http:" || s.startsWith("http://"));
+  grades.push({
+    label: "CSP: no insecure http: sources",
+    status: isHttps && httpSources.length ? "fail" : "pass",
+    detail:
+      isHttps && httpSources.length
+        ? `Policy allows ${[...new Set(httpSources)].join(", ")} on an HTTPS page — active content can be downgraded to HTTP.`
+        : "No http: sources to downgrade this page.",
+    weight: 1,
+  });
+  // data: URLs in script sources can carry attacker-supplied scripts.
+  const allowsDataScript = scriptSources.includes("data:");
+  grades.push({
+    label: "CSP: no data: script sources",
+    status: allowsDataScript ? "fail" : "pass",
+    detail: allowsDataScript
+      ? "Script sources allow data: — attacker-supplied data URLs can run as scripts."
+      : "Script sources do not allow data: URLs.",
+    weight: 2,
+  });
+  return grades;
+}
+
 async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<SeoToolResult> {
   const found = new Map(collectSecurityHeaders(page.headers).map((h) => [h.name, h.value]));
   const checks: WCheck[] = [];
@@ -2754,6 +2904,9 @@ async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<S
       2,
     ),
   );
+  for (const grade of gradeContentSecurityPolicy(csp ?? null, isHttps)) {
+    checks.push(mk(grade.label, grade.status, grade.detail, grade.weight));
+  }
   const xcto = (found.get("x-content-type-options") ?? "").toLowerCase();
   checks.push(
     mk(
