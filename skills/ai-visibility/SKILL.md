@@ -49,7 +49,7 @@ BotView's 12 checks and their points (`tools/botview.py`, `audit()`). Record eac
 | llms.txt present & valid | 16 | `/llms.txt` returns 200 and starts with `#` |
 | llms.txt links to key pages | 6 | At least 3 real markdown links in llms.txt |
 | llms-full.txt (bonus) | 4 | `/llms-full.txt` returns 200 (optional) |
-| AI crawlers not blocked | 12 | None of the 8 AI crawlers is blocked |
+| AI crawlers not blocked | 12 | None of the 10 AI crawlers is blocked |
 | Sitemap present | 8 | `/sitemap.xml` returns 200 with at least one URL |
 
 Checklist:
@@ -60,7 +60,7 @@ Evidence to record: the breakdown table as the tool printed it, with each failed
 
 ## Step 3 — Verify the robots.txt result by hand
 
-BotView reports which of the 8 AI crawlers are blocked (`GPTBot`, `ChatGPT-User`, `ClaudeBot`, `Claude-Web`, `PerplexityBot`, `Google-Extended`, `CCBot`, `Bytespider`), but it cannot tell you *why* — and the why is usually not in the repo. This is the step the tool was built to catch.
+BotView reports which of the 10 AI crawlers are blocked (`OAI-SearchBot`, `ChatGPT-User`, `Claude-SearchBot`, `PerplexityBot`, `GPTBot`, `ClaudeBot`, `Google-Extended`, `CCBot`, `Bytespider`, `Meta-ExternalAgent`), but it cannot tell you *why* — and the why is usually not in the repo. This is the step the tool was built to catch.
 
 **Always read the LIVE robots.txt top to bottom — never trust the site's source code.**
 
@@ -71,7 +71,7 @@ BotView reports which of the 8 AI crawlers are blocked (`GPTBot`, `ChatGPT-User`
 The Cloudflare trap (learned the hard way): on usaattorneys.company, the site's own robots config explicitly *allowed* every AI crawler. The live file told a different story: Cloudflare's "managed content" block sat on top of it, with `Disallow: /` for GPTBot, ClaudeBot, ChatGPT-User, Claude-Web, Google-Extended, CCBot and Bytespider. The site was invisible to most AI crawlers while its code said the opposite. The fix was not in the repo; it was a Cloudflare dashboard setting (AI Crawl Control / managed robots).
 
 Checklist:
-- [ ] Live robots.txt fetched and read top to bottom; each of the 8 crawlers marked allowed / blocked / not mentioned, with the group that decides it quoted.
+- [ ] Live robots.txt fetched and read top to bottom; each of the 10 crawlers marked allowed / blocked / not mentioned, with the group that decides it quoted.
 - [ ] Live file compared against the repo's robots config; any disagreement recorded with the live file's wording.
 - [ ] If blocked but the codebase allows it: suspected CDN/managed-robots layer noted, with the header or dashboard setting that proves it.
 
@@ -133,7 +133,7 @@ Evidence to record: the before/after scores with dates, and the re-audit output 
 
 ## Step 7 — Hand off and re-check
 
-This skill covers the BotView audit only — 12 checks on the homepage and four files. It is not a full SEO audit: that is the orchestrator in `agents/SKILL.md` plus the 13 checker tools in `tools/src/`.
+This skill covers the BotView audit only — 12 checks on the homepage and four files. It is not a full SEO audit: that is the orchestrator in `agents/SKILL.md` plus the checker tools in `tools/src/`.
 
 1. Hand the report to the AI Search Agent (`agents/SKILL.md` §6) for what BotView does not cover: the AI Overview citation test on 2–3 target queries, extractable content formats (comparison tables, stat blocks, FAQ sections), and entity clarity (consistent brand name, Organization schema, same-as links to real profiles).
 2. Re-run this audit monthly and record the date each time — an audit without a date goes stale silently.
@@ -199,4 +199,4 @@ Severity scale (see [README.md](../../README.md#how-the-agent-suite-works)): **C
 
 ## What this is not
 
-Not a full SEO audit — that is the orchestrator and the 14 specialist agents in `agents/SKILL.md`, plus the 13 checker tools in `tools/src/`. This skill covers the BotView audit only: 12 checks on the homepage and four files. And no invented figures anywhere: no traffic numbers, ratings, review counts, or client results the run did not fetch.
+Not a full SEO audit — that is the orchestrator and the 14 specialist agents in `agents/SKILL.md`, plus the checker tools in `tools/src/`. This skill covers the BotView audit only: 12 checks on the homepage and four files. And no invented figures anywhere: no traffic numbers, ratings, review counts, or client results the run did not fetch.

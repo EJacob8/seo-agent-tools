@@ -43,7 +43,7 @@ See [CHANGELOG.md](./CHANGELOG.md) for the release history.
 | 16 | Readability Checker | Flesch reading ease, grade level and sentence length over the page's visible text | [Open](https://frinjo.me/readability-checker) |
 | 17 | SERP Preview Checker | Title/description pixel width and truncation risk, with the snippet as Google shows it | [Open](https://frinjo.me/serp-preview-checker) |
 | 18 | Security Headers Checker | HSTS, CSP, clickjacking, MIME-sniffing, referrer and permissions headers, scored | [Open](https://frinjo.me/security-headers-checker) |
-| 19 | Hreflang Checker | Hreflang alternates, x-default, language-code validity, duplicates and self-reference for multilingual sites | In this repo — live page pending |
+| 19 | Hreflang Checker | Hreflang alternates, x-default, language-code validity, duplicates and self-reference for multilingual sites | [Open](https://frinjo.me/hreflang-checker) |
 
 ## How the agent suite works
 
@@ -126,14 +126,17 @@ python3 tools/botview.py overview https://example.com
 ## Development
 
 The tools live in `tools/` and are developed standalone — install, typecheck
-and test from that directory:
+and test from the repo root:
 
 ```bash
-cd tools
-npm install
+npm install         # installs the tools/ dependencies (the root package.json
+                    # delegates into tools/, where the Next.js package lives)
 npm run typecheck   # tsc --noEmit
 npm test            # compiles src/lib + tests, runs them with node:test
 ```
+
+Prefer working inside `tools/` directly? `cd tools` and the same three
+commands work there.
 
 `tools/package.json` pins Next.js + React (the versions the code's App Router
 usage needs) and `tools/tsconfig.json` wires up the `@/*` path alias the
@@ -212,8 +215,10 @@ tools/
     │       readability-checker/        serp-preview-checker/
     │       security-headers-checker/
     └── components/
-        └── SeoToolRunner.tsx       — the shared client component: URL form,
-                                      run state, and the scored results list
+        ├── SeoToolRunner.tsx       — the shared client component: URL form,
+        │                             run state, and the scored results list
+        ├── SeoToolPage.tsx         — the page shell every tool page renders
+        └── ui.tsx                  — the button primitives the pages import
 ```
 
 How a check runs end to end: a tool page renders `SeoToolRunner` with its tool
