@@ -43,7 +43,7 @@ See [CHANGELOG.md](./CHANGELOG.md) for the release history.
 | 16 | Readability Checker | Flesch reading ease, grade level and sentence length over the page's visible text | [Open](https://frinjo.me/readability-checker) |
 | 17 | SERP Preview Checker | Title/description pixel width and truncation risk, with the snippet as Google shows it | [Open](https://frinjo.me/serp-preview-checker) |
 | 18 | Security Headers Checker | HSTS, CSP, clickjacking, MIME-sniffing, referrer and permissions headers, scored | [Open](https://frinjo.me/security-headers-checker) |
-| 19 | Hreflang Checker | Hreflang alternates, x-default, language-code validity, duplicates and self-reference for multilingual sites | In this repo — live page pending |
+| 19 | Hreflang Checker | Hreflang alternates, x-default, language-code validity, duplicates and self-reference for multilingual sites | [Open](https://frinjo.me/hreflang-checker) |
 
 ## How the agent suite works
 
@@ -126,14 +126,17 @@ python3 tools/botview.py overview https://example.com
 ## Development
 
 The tools live in `tools/` and are developed standalone — install, typecheck
-and test from that directory:
+and test from the repo root:
 
 ```bash
-cd tools
-npm install
+npm install         # installs the tools/ dependencies (the root package.json
+                    # delegates into tools/, where the Next.js package lives)
 npm run typecheck   # tsc --noEmit
 npm test            # compiles src/lib + tests, runs them with node:test
 ```
+
+Prefer working inside `tools/` directly? `cd tools` and the same three
+commands work there.
 
 `tools/package.json` pins Next.js + React (the versions the code's App Router
 usage needs) and `tools/tsconfig.json` wires up the `@/*` path alias the
@@ -145,7 +148,7 @@ a BotView smoke test (`python3 tools/botview.py audit https://example.com
 --json` must exit 0 with valid JSON). Issue and pull-request templates live
 in `.github/`.
 
-> Note: the 17 tool pages and `SeoToolRunner` import two shared UI modules
+> Note: the 19 tool pages and `SeoToolRunner` import two shared UI modules
 > — `@/components/SeoToolPage` (the page shell) and `@/components/ui`
 > (the button primitives) — which now live in `tools/src/components/`, so
 > `npm run typecheck` passes on the whole `tools/` package.
@@ -156,10 +159,8 @@ in `.github/`.
   orchestrator workflow plus all 14 specialist playbooks with their full
   checklists. Drop it into your own AI assistant setup and run audits with it.
 - [`skills/`](skills/) — the 10 standalone agent skills listed above.
-- [`tools/`](tools/) — the source code of the 18 checker tools (17 with
-  pages in this repo — 13 live on Frinjo plus the 4 pages added here; 1
-  pending a live page — see **Source code** below), plus the BotView
-  Python auditor.
+- [`tools/`](tools/) — the source code of the 19 checker tools, all 19
+  with pages in this repo, plus the BotView Python auditor.
 - [`examples/sample-audit-report.md`](examples/sample-audit-report.md) — a
   real BotView audit of frinjo.me (2026-11-30, 100/100), so you can see the
   findings format — score breakdown, findings by severity, phased action
@@ -170,13 +171,11 @@ in `.github/`.
 
 ## Source code
 
-The [`tools/`](tools/) folder holds the **exact source code of the 18 checker
-tools** — 17 with pages in this repo (13 running live on
-[frinjo.me/seo](https://frinjo.me/seo) plus the 4 pages added here) and 1
-more pending a live page — not a rewrite
-or a sample. (The 14th tool, Keyword Traffic Checker, predates this suite and
-lives in the main Frinjo codebase.) The folder mirrors the Next.js app layout
-the code was taken from:
+The [`tools/`](tools/) folder holds the **exact source code of the 19 checker
+tools** — all 19 with pages in this repo — not a rewrite or a sample. (The 14th tool, Keyword Traffic Checker, predates this suite —
+its page and analyzer now live here too; its Frinjo volume-data source was
+not ported, so no search-volume figures are reported.) The folder mirrors
+the Next.js app layout the code was taken from:
 
 ```
 tools/
@@ -188,7 +187,7 @@ tools/
 ├── tsconfig.test.json              — test-only config: compiles src/lib to .test-out
 └── src/
     ├── lib/
-    │   ├── seo-tools.ts            — all 18 analyzers in one module: fetch,
+    │   ├── seo-tools.ts            — all 19 analyzers in one module: fetch,
     │   │                             parse, run the checks, score the result
     │   ├── fixtures.ts             — shared fixtures for the tests
     │   ├── analyzers.test.ts       — tests for the analyzers
@@ -201,7 +200,7 @@ tools/
     │   ├── api/
     │   │   └── seo-check/route.ts  — the single API route every tool page
     │   │                             calls (GET ?url=<target>&tool=<id>)
-    │   └── <tool-slug>/page.tsx    — one page per tool, 17 in total:
+    │   └── <tool-slug>/page.tsx    — one page per tool, 19 in total:
     │       technical-seo-checker/      schema-checker/
     │       sitemap-checker/            on-page-seo-checker/
     │       meta-tag-checker/           robots-txt-checker/
@@ -210,7 +209,7 @@ tools/
     │       competitor-checker/         internal-link-checker/
     │       content-brief-generator/    heading-structure-checker/
     │       readability-checker/        serp-preview-checker/
-    │       security-headers-checker/
+    │       security-headers-checker/    keyword-traffic-checker/
     └── components/
         ├── SeoToolRunner.tsx       — the shared client component: URL form,
         │                             run state, and the scored results list

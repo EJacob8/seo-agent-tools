@@ -128,7 +128,11 @@ class PageParser(HTMLParser):
             return
         if self._template_depth:
             return
-        a = dict(attrs)
+        # HTMLParser reports a valueless attribute (<meta name>,
+        # <link rel>) as None, not "". Normalise to "" so the
+        # .lower() checks below cannot crash the whole audit on
+        # such markup, and content/href never become None.
+        a = {name: value or "" for name, value in attrs}
         if tag == "svg":
             self._svg_depth += 1
         elif tag == "title" and self._svg_depth:
@@ -141,6 +145,12 @@ class PageParser(HTMLParser):
             self._flush_h1()
             self._current_h1 = []
             self._in_h1 = True
+        elif tag == "br":
+            # A line break inside a heading is a word boundary, not a
+            # join: "<h1>Buy<br>shoes</h1>" reads "Buy shoes", not
+            # "Buyshoes". Outside a heading this is a no-op.
+            if self._current_h1 is not None:
+                self._current_h1.append(" ")
         elif tag in ("script", "style", "noscript"):
             self._skip += 1
             # A script type is a MIME type: its essence is
@@ -221,7 +231,16 @@ class PageParser(HTMLParser):
         # None means no heading is open; an empty list means an (unclosed)
         # heading with no text yet, which still counts as one <h1>.
         if self._current_h1 is not None:
-            self.h1.append("".join(self._current_h1).strip())
+            heading = "".join(self._current_h1).strip()
+            self.h1.append(heading)
+            # The heading is readable text too: view() prints text_parts as
+            # "the page as plain text", and audit() measures readable text
+            # from it — so the heading belongs there as well. Appending here
+            # (once per <h1> element, at its close) keeps document order and
+            # cannot double-count: an unclosed heading is flushed exactly
+            # once, by close(). Empty headings add nothing.
+            if heading:
+                self.text_parts.append(heading)
             self._current_h1 = None
 
     def close(self):
@@ -232,10 +251,50 @@ class PageParser(HTMLParser):
         self._flush_h1()
 
 
+def _robots_pattern_match_len(pattern, path):
+    """Length of `pattern` if it matches `path`, else -1.
+
+    Mirrors robotsPatternToRegExp / robotsPatternMatchLen in seo-tools.ts
+    (RFC 9309 section 2.2.3): `*` matches any run of characters, a trailing
+    `$` anchors the end, anything else is literal, and the match is a prefix
+    match from the start of the path. An empty pattern is no rule.
+    """
+    if not pattern:
+        return -1
+    anchored = pattern.endswith("$")
+    body = pattern[:-1] if anchored else pattern
+    regex = "^" + ".*".join(re.escape(part) for part in body.split("*"))
+    if anchored:
+        regex += "$"
+    return len(pattern) if re.match(regex, path) else -1
+
+
+def _root_blocked(groups):
+    """Whether the merged `groups` block the site root, as robotsBlocks in
+    seo-tools.ts decides it: the longest matching pattern wins, and Allow
+    wins a tie (RFC 9309 section 2.2.2)."""
+    best = -1
+    blocked = False
+    for g in groups:
+        for pattern in g["disallow"]:
+            n = _robots_pattern_match_len(pattern, "/")
+            if n >= 0 and n > best:
+                best, blocked = n, True
+        for pattern in g["allow"]:
+            n = _robots_pattern_match_len(pattern, "/")
+            if n >= 0 and n >= best:
+                best, blocked = n, False
+    return blocked
+
+
 def parse_robots(text):
     """Return {bot: 'allowed'|'blocked'|'not mentioned'} for AI bots."""
     if not text:
         return {b: "unknown (no robots.txt)" for b in AI_BOTS}
+    # A UTF-8 BOM would otherwise stay on the first key, so the first
+    # "User-agent" line was never recognised and its group was lost.
+    if text.startswith("\ufeff"):
+        text = text[1:]
     # Parse into user-agent groups (RFC 9309 section 2.2.1), mirroring
     # parseRobotsFull in seo-tools.ts: consecutive User-agent lines share
     # one group, and a User-agent line after any rule starts a new group.
@@ -274,10 +333,11 @@ def parse_robots(text):
                       if bot.lower() in (a.lower() for a in g["agents"])]
         if not applicable:
             applicable = [g for g in groups if "*" in g["agents"]]
-        # Only "Disallow: /" counts as blocking an AI crawler, and an
-        # equally specific "Allow: /" wins the tie.
-        blocked = (any("/" in g["disallow"] for g in applicable)
-                   and not any("/" in g["allow"] for g in applicable))
+        # A crawler is blocked when the rules block the site root: "/",
+        # and also "/*", "/$" or "*", which the web checker already reads
+        # as blocking. Path-only rules ("/admin/") don't match the root,
+        # and an equally specific Allow wins the tie.
+        blocked = _root_blocked(applicable)
         out[bot] = "blocked" if blocked else "allowed (not blocked)"
     return out
 
@@ -333,14 +393,28 @@ def audit(base):
         "found" if s_full == 200 else "not present (optional)", 4)
 
     # robots.txt — are AI crawlers let in?
-    _, robots = fetch(base + "/robots.txt")
-    bot_rules = parse_robots(robots)
-    blocked = [b for b, v in bot_rules.items() if v == "blocked"]
-    add("AI crawlers not blocked", not blocked,
-        ("blocked: " + ", ".join(blocked)) if blocked
-        else "GPTBot, ClaudeBot, PerplexityBot… all allowed", 12)
+    s_robots, robots = fetch(base + "/robots.txt")
+    if s_robots is None or s_robots == 0:
+        # The fetch failed entirely (DNS/connection error): the file was
+        # never read, so awarding "not blocked" would be a false positive.
+        # curl reports status 000 (i.e. 0) when it gets no HTTP response,
+        # so 0 is a failure too. A genuinely missing robots.txt
+        # (404 / empty body) still means nothing is blocked and keeps the
+        # old behaviour below.
+        bot_rules = {b: "unknown (robots.txt fetch failed)"
+                     for b in AI_BOTS}
+        add("AI crawlers not blocked", False,
+            "robots.txt fetch failed — could not verify", 0, 12)
+    else:
+        bot_rules = parse_robots(robots)
+        blocked = [b for b, v in bot_rules.items() if v == "blocked"]
+        add("AI crawlers not blocked", not blocked,
+            ("blocked: " + ", ".join(blocked)) if blocked
+            else "GPTBot, ClaudeBot, PerplexityBot… all allowed", 12)
 
-    # sitemap
+    # sitemap — a <sitemapindex> lists child sitemaps, not pages, so
+    # count via parse_sitemap() instead of raw <loc> matches: an index
+    # with 2 children is not "2 URLs" (issue #69).
     s_sm, sm = fetch(base + "/sitemap.xml")
     sm_pages, sm_children = parse_sitemap(sm) if s_sm == 200 else ([], [])
     n_urls = len(sm_pages)
@@ -401,11 +475,10 @@ def generate(base):
     if not base.startswith("http"):
         base = "https://" + base
     base = base.rstrip("/")
-    _, sm = fetch(base + "/sitemap.xml")
-    pages, children = parse_sitemap(sm)
-    # A sitemap index lists child sitemaps, not pages; following them is
-    # #69. Until then, list the child sitemaps as before.
-    urls = (pages or children)[:60]
+    # collect_sitemap_urls() follows sitemap indexes (breadth-first,
+    # deduplicated) instead of regexing <loc> out of /sitemap.xml — an
+    # index's <loc> entries are child sitemap files, not pages (#69).
+    urls = collect_sitemap_urls(base)[:60]
     if not urls:
         print("No sitemap found — cannot generate. Add a sitemap first.")
         return
@@ -518,6 +591,10 @@ def check_page(url):
                 "issues": [f"Unreachable ({detail})"]}
     p = PageParser()
     p.feed(html)
+    # Close the parser so an unclosed <h1> at end-of-file is flushed
+    # (PageParser.close does the flush); without this, overview mode
+    # scored such a page as "Missing or multiple H1".
+    p.close()
     score = 0
     if p.title:
         score += 25

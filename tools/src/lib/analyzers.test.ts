@@ -436,6 +436,59 @@ describe("images analyzer", () => {
     assert.equal(result.items?.length, 4);
   });
 
+  describe("image file weight without Content-Length (#203)", () => {
+    const page = (src: string) =>
+      `<!doctype html><html><head><title>Weight</title></head><body><h1>Weight</h1>` +
+      `<img src="${src}" alt="Hero" width="1200" height="630" loading="lazy"></body></html>`;
+    const weigh = async (route: StubRoute) => {
+      const restore = installFetchStub(
+        goodPageRoutes({
+          [`${ORIGIN}/`]: { status: 200, body: page("/hero.webp") },
+          [`${ORIGIN}/hero.webp`]: route,
+        }),
+      );
+      try {
+        return await runSeoCheck("images", { url: `${ORIGIN}/` });
+      } finally {
+        restore();
+      }
+    };
+    const weight = (result: Awaited<ReturnType<typeof weigh>>) =>
+      result.checks.find((c) => c.label === "Image file weight");
+
+    it("fails a 600 KB image served without Content-Length, without reading it all", async () => {
+      const result = await weigh({ status: 200, body: new Uint8Array(614_400) });
+      assert.equal(checkStatus(result, "Image files reachable"), "pass");
+      assert.equal(weight(result)?.status, "fail");
+      assert.match(weight(result)?.detail ?? "", /^1 sampled image\(s\) exceed 200 KB: \d+\+ KB/);
+      assert.doesNotMatch(weight(result)?.detail ?? "", /\b1 KB/);
+      assert.ok(result.score < 100);
+    });
+
+    it("warns on a 300 KB image served without Content-Length and reports its size", async () => {
+      const result = await weigh({ status: 200, body: new Uint8Array(300_000) });
+      assert.equal(weight(result)?.status, "warn");
+      assert.match(weight(result)?.detail ?? "", /: 293 KB —/);
+    });
+
+    it("passes a small image served without Content-Length", async () => {
+      const result = await weigh({ status: 200, body: new Uint8Array(40_000) });
+      assert.equal(weight(result)?.status, "pass");
+      assert.match(weight(result)?.detail ?? "", /\(largest: 39 KB\)/);
+    });
+
+    it("still takes the size from Content-Length when it is sent", async () => {
+      const result = await weigh({ status: 200, body: "x", headers: { "content-length": "614400" } });
+      assert.equal(weight(result)?.status, "fail");
+      assert.match(weight(result)?.detail ?? "", /: 600 KB —/);
+    });
+
+    it("still reports a broken image", async () => {
+      const result = await weigh({ status: 404, body: new Uint8Array(614_400) });
+      assert.equal(checkStatus(result, "Image files reachable"), "fail");
+    });
+  });
+
   it("warns when the page has no images", async (t) => {
     const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: BAD_HTML } }));
     t.after(restore);
@@ -621,5 +674,112 @@ describe("brief analyzer", () => {
     assert.equal(checkStatus(result, "Keyword density"), "pass");
     assert.equal(checkStatus(result, "Current word count"), "pass");
     assert.match(result.summary, /Target: [\d,]+\+ words/);
+  });
+});
+
+describe("technical analyzer: non-rendered markup", () => {
+  it("does not read the title, meta description or canonical from <template>, <svg> or comments", async (t) => {
+    const page =
+      `<!doctype html><html lang="en"><head>` +
+      `<template><title>Template title</title><meta name="description" content="inert">` +
+      `<link rel="canonical" href="https://example.com/"></template>` +
+      `<!-- <meta name="description" content="old"> -->` +
+      `</head><body><svg><title>Icon label</title></svg><h1>Real</h1></body></html>`;
+    t.after(installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } })));
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Title tag"), "fail");
+    assert.equal(checkStatus(result, "Meta description"), "fail");
+    assert.equal(checkStatus(result, "Canonical URL"), "warn");
+  });
+});
+
+describe("structured data: non-rendered markup", () => {
+  const GHOST_PAGE =
+    `<!doctype html><html><head><title>T</title>\n` +
+    `<!-- <script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","headline":"Ghost"}</script> -->\n` +
+    `<template><script type="application/ld+json">{"@type":"Product","name":"Ghost product"}</script></template>\n` +
+    `</head><body><h1>Hi</h1></body></html>`;
+
+  it("does not count JSON-LD inside a comment or a <template> (#202)", async (t) => {
+    t.after(installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: GHOST_PAGE } })));
+    const result = await runSeoCheck("schema", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "JSON-LD present"), "fail");
+    assert.equal(checkStatus(result, "Schema types found"), "warn");
+    assert.doesNotMatch(result.summary, /Article|Product/);
+  });
+
+  it("still reads real JSON-LD next to inert copies, including a `<!--` in its text", async (t) => {
+    const body = GHOST_PAGE.replace(
+      "</head>",
+      `<script type="application/ld+json; charset=utf-8">{"@context":"https://schema.org","@type":"Person","name":"<!-- not a comment -->"}</script></head>`,
+    );
+    t.after(installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body } })));
+    const result = await runSeoCheck("schema", { url: `${ORIGIN}/` });
+    const present = result.checks.find((c) => c.label === "JSON-LD present");
+    assert.equal(present?.status, "pass");
+    assert.match(present?.detail ?? "", /^1 JSON-LD block found/);
+    assert.equal(checkStatus(result, "JSON-LD is valid JSON"), "pass");
+    assert.deepEqual(result.items, [{ label: "Person", value: "JSON-LD", status: "pass" }]);
+  });
+
+  it("does not count microdata inside a comment or a <template>", async () => {
+    const body =
+      `<!doctype html><html><head><title>T</title></head><body>` +
+      `<!-- <div itemscope itemtype="https://schema.org/Product"></div> -->` +
+      `<template><div itemscope itemtype="https://schema.org/Offer"></div></template>` +
+      `<h1>Hi</h1></body></html>`;
+    const live = body.replace("<!-- ", "").replace(" -->", "");
+    for (const [page, detail] of [[body, /^No schema\.org microdata/], [live, /^1 element/]] as const) {
+      const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } }));
+      try {
+        const result = await runSeoCheck("schema", { url: `${ORIGIN}/` });
+        assert.match(result.checks.find((c) => c.label === "Microdata")?.detail ?? "", detail);
+      } finally {
+        restore();
+      }
+    }
+  });
+
+  it("gives the Local SEO and Competitor checks no types from inert JSON-LD", async (t) => {
+    const body = GHOST_PAGE.replace('"Product"', '"LocalBusiness"');
+    t.after(
+      installFetchStub(
+        goodPageRoutes({
+          [`${ORIGIN}/`]: { status: 200, body },
+          "https://example.org/": { status: 200, body: SCHEMA_GOOD_HTML },
+        }),
+      ),
+    );
+    const local = await runSeoCheck("local", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(local, "LocalBusiness schema"), "fail");
+    const competitor = await runSeoCheck("competitor", { url: `${ORIGIN}/`, url2: "https://example.org/" });
+    assert.equal(competitor.compare?.rows.find((r) => r.label === "Schema types")?.a, "0");
+  });
+});
+
+describe("hreflang analyzer", () => {
+  const hreflangPage = (codes: string[]) => `<!doctype html>
+<html><head>
+${codes.map((c) => `<link rel="alternate" hreflang="${c}" href="https://example.com/${c.toLowerCase()}/" />`).join("\n")}
+<link rel="alternate" hreflang="x-default" href="https://example.com/" />
+<link rel="alternate" hreflang="en" href="https://example.com/" />
+</head><body><p>Page.</p></body></html>`;
+
+  it("passes Language codes valid for BCP 47 script and numeric-region codes", async (t) => {
+    const restore = installFetchStub({
+      [`${ORIGIN}/`]: { status: 200, body: hreflangPage(["zh-Hans", "zh-Hant-TW", "es-419"]) },
+    });
+    t.after(restore);
+    const result = await runSeoCheck("hreflang", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Language codes valid"), "pass");
+  });
+
+  it("still fails genuinely malformed codes", async (t) => {
+    const restore = installFetchStub({
+      [`${ORIGIN}/`]: { status: 200, body: hreflangPage(["english", "e"]) },
+    });
+    t.after(restore);
+    const result = await runSeoCheck("hreflang", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Language codes valid"), "fail");
   });
 });

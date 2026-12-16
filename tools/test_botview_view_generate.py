@@ -74,9 +74,9 @@ class ViewGenerateTest(unittest.TestCase):
         out = self.capture(botview.view, "https://example.com")
         self.assertIn("# Viewed Page", out)
         self.assertIn("Readable text for the view mode.", out)
-        # Heading text is not part of text_parts, so the char count is
-        # the readable paragraph only.
-        expected = len("Readable text for the view mode.")
+        # Heading text is part of text_parts (issue #70), so the char
+        # count covers the heading plus the readable paragraph.
+        expected = len("View Heading Readable text for the view mode.")
         self.assertIn(f"--- {expected} chars of readable text", out)
 
     def test_view_adds_scheme_for_bare_host(self):

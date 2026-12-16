@@ -1,12 +1,14 @@
 /**
- * Tests for the four analyzers added in the 2026-11-30 expansion:
- * headings, readability, serp-preview and security-headers. Only the pure
- * helpers are exercised here — the analyzers themselves are thin wrappers
- * over these helpers plus the shared fetch layer.
+ * Tests for the pure helpers of the analyzers added in the 2026-11-30
+ * expansion (headings, readability, serp-preview, security-headers) and
+ * the keyword-traffic analyzer (fixes #6). Only the pure helpers are
+ * exercised here — the analyzers themselves are thin wrappers over these
+ * helpers plus the shared fetch layer.
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  classifyKeywordIntent,
   collectHeadings,
   collectSecurityHeaders,
   countSyllables,
@@ -16,6 +18,8 @@ import {
   extractPageLanguage,
   extractTitle,
   extractVisibleText,
+  gradeContentSecurityPolicy,
+  keywordIntentSignals,
   readabilityStats,
   SECURITY_HEADER_NAMES,
 } from "./seo-tools";
@@ -171,6 +175,33 @@ describe("extractTitle / extractMetaDescription", () => {
     assert.equal(extractTitle("<p>no head</p>"), null);
     assert.equal(extractMetaDescription("<p>no head</p>"), null);
   });
+
+  it("ignores a <title> inside an inline SVG, a <template> or a comment", () => {
+    assert.equal(extractTitle(`<svg><title>Icon label</title></svg><h1>Real</h1>`), null);
+    assert.equal(extractTitle(`<template><title>Template title</title></template>`), null);
+    assert.equal(extractTitle(`<!-- <title>Commented</title> --><p>x</p>`), null);
+  });
+
+  it("still finds the document title when an SVG title comes first in the body", () => {
+    assert.equal(extractTitle(`<body><svg><title>Menu</title></svg></body>`), null);
+    assert.equal(
+      extractTitle(`<head><title>Real Page</title></head><body><svg><title>Menu</title></svg></body>`),
+      "Real Page",
+    );
+    // Real <title> after an earlier inert one.
+    assert.equal(extractTitle(`<!-- <title>Old</title> --><title>Real Page</title>`), "Real Page");
+  });
+
+  it("ignores a meta description inside a <template> or a comment", () => {
+    assert.equal(extractMetaDescription(`<template><meta name="description" content="inert"></template>`), null);
+    assert.equal(extractMetaDescription(`<!-- <meta name="description" content="old"> -->`), null);
+    assert.equal(
+      extractMetaDescription(
+        `<template><meta name="description" content="inert"></template><meta name="description" content="real">`,
+      ),
+      "real",
+    );
+  });
 });
 
 describe("estimatePixelWidth", () => {
@@ -241,6 +272,142 @@ describe("estimatePixelWidth", () => {
   });
 });
 
+describe("gradeContentSecurityPolicy", () => {
+  it("passes a strict policy on every graded check", () => {
+    const grades = gradeContentSecurityPolicy(
+      "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'",
+      true,
+    );
+    assert.equal(grades.length, 5);
+    for (const g of grades) assert.equal(g.status, "pass");
+  });
+
+  it("fails unsafe-inline / unsafe-eval and warns on wildcard and missing directives", () => {
+    const grades = gradeContentSecurityPolicy("default-src * 'unsafe-inline' 'unsafe-eval'", true);
+    const byLabel = new Map(grades.map((g) => [g.label, g.status]));
+    assert.equal(byLabel.get("CSP: no unsafe-inline / unsafe-eval"), "fail");
+    assert.equal(byLabel.get("CSP: no wildcard sources"), "warn");
+    assert.equal(byLabel.get("CSP: object-src and base-uri set"), "warn");
+    assert.equal(byLabel.get("CSP: no insecure http: sources"), "pass");
+    assert.equal(byLabel.get("CSP: no data: script sources"), "pass");
+  });
+
+  it("falls back to default-src when script-src is absent", () => {
+    const grades = gradeContentSecurityPolicy(
+      "default-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'",
+      true,
+    );
+    assert.equal(grades[0].status, "fail");
+  });
+
+  it("fails http: sources on an HTTPS page but not on plain HTTP", () => {
+    const policy =
+      "default-src 'self' http:; script-src 'self' http://cdn.example.com; object-src 'none'; base-uri 'self'";
+    assert.equal(gradeContentSecurityPolicy(policy, true)[3].status, "fail");
+    assert.equal(gradeContentSecurityPolicy(policy, false)[3].status, "pass");
+  });
+
+  it("returns no checks without a policy and matches directive names case-insensitively", () => {
+    assert.deepEqual(gradeContentSecurityPolicy(null, true), []);
+    const grades = gradeContentSecurityPolicy(
+      "SCRIPT-SRC 'UNSAFE-INLINE'; OBJECT-SRC 'none'; BASE-URI 'self'",
+      true,
+    );
+    assert.equal(grades[0].status, "fail");
+  });
+
+  it("fails when scripts are unrestricted and passes an explicitly empty script-src", () => {
+    const unrestricted = gradeContentSecurityPolicy("object-src 'none'; base-uri 'self'", true);
+    assert.equal(unrestricted[0].status, "fail");
+    assert.equal(unrestricted[1].status, "warn");
+    const blocked = gradeContentSecurityPolicy("script-src; object-src 'none'; base-uri 'self'", true);
+    for (const g of blocked) assert.equal(g.status, "pass");
+  });
+
+  it("catches permissive script-src-elem / script-src-attr overrides", () => {
+    const grades = gradeContentSecurityPolicy(
+      "script-src 'self'; script-src-elem * 'unsafe-inline'; object-src 'none'; base-uri 'self'",
+      true,
+    );
+    assert.equal(grades[0].status, "fail");
+    assert.equal(grades[1].status, "warn");
+  });
+
+  it("warns on broad scheme and wildcard-host script sources", () => {
+    for (const src of ["https:", "https://*", "https://*.example.com", "*.example.com"]) {
+      const grades = gradeContentSecurityPolicy(
+        `script-src 'self' ${src}; object-src 'none'; base-uri 'self'`,
+        true,
+      );
+      assert.equal(grades[1].status, "warn", src);
+    }
+  });
+
+  it("fails data: script sources", () => {
+    const grades = gradeContentSecurityPolicy(
+      "script-src 'self' data:; object-src 'none'; base-uri 'self'",
+      true,
+    );
+    assert.equal(grades[4].label, "CSP: no data: script sources");
+    assert.equal(grades[4].status, "fail");
+  });
+
+  it("warns on permissive object-src / base-uri values", () => {
+    const statusOf = (policy: string) => {
+      const grades = gradeContentSecurityPolicy(policy, true);
+      return new Map(grades.map((g) => [g.label, g.status])).get("CSP: object-src and base-uri set");
+    };
+    assert.equal(
+      statusOf("default-src 'self'; script-src 'self'; object-src *; base-uri 'self'"),
+      "warn",
+    );
+    assert.equal(
+      statusOf("default-src 'self'; script-src 'self'; object-src 'none'; base-uri *"),
+      "warn",
+    );
+  });
+
+  it("keeps only the first occurrence of a repeated directive", () => {
+    const grades = gradeContentSecurityPolicy(
+      "script-src 'self'; script-src * 'unsafe-inline'; object-src 'none'; base-uri 'self'",
+      true,
+    );
+    assert.equal(grades[0].status, "pass");
+    assert.equal(grades[1].status, "pass");
+  });
+
+  it("ignores 'unsafe-inline' alongside a nonce or hash but not 'unsafe-eval'", () => {
+    const nonce = gradeContentSecurityPolicy(
+      "script-src 'nonce-r4nd0m' 'unsafe-inline'; object-src 'none'; base-uri 'self'",
+      true,
+    );
+    assert.equal(nonce[0].status, "pass");
+    const hash = gradeContentSecurityPolicy(
+      "script-src 'sha256-abc' 'unsafe-inline'; object-src 'none'; base-uri 'self'",
+      true,
+    );
+    assert.equal(hash[0].status, "pass");
+    const evalStillFails = gradeContentSecurityPolicy(
+      "script-src 'nonce-r4nd0m' 'unsafe-inline' 'unsafe-eval'; object-src 'none'; base-uri 'self'",
+      true,
+    );
+    assert.equal(evalStillFails[0].status, "fail");
+  });
+
+  it("ignores http: in report-uri but warns on wildcards in non-script directives", () => {
+    const report = gradeContentSecurityPolicy(
+      "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; report-uri http://reports.example/csp",
+      true,
+    );
+    assert.equal(report[3].status, "pass");
+    const imgWildcard = gradeContentSecurityPolicy(
+      "default-src 'self'; script-src 'self'; img-src *; object-src 'none'; base-uri 'self'",
+      true,
+    );
+    assert.equal(imgWildcard[1].status, "warn");
+  });
+});
+
 describe("collectSecurityHeaders", () => {
   it("reports every tracked header with its value or null", () => {
     const headers = new Headers({
@@ -253,5 +420,43 @@ describe("collectSecurityHeaders", () => {
     assert.equal(byName.get("strict-transport-security"), "max-age=63072000");
     assert.equal(byName.get("x-content-type-options"), "nosniff");
     assert.equal(byName.get("content-security-policy"), null);
+  });
+});
+
+describe("classifyKeywordIntent", () => {
+  it("reads buying words as commercial intent", () => {
+    assert.equal(classifyKeywordIntent("best plumber austin"), "commercial");
+    assert.equal(classifyKeywordIntent("plumber vs electrician"), "commercial");
+  });
+
+  it("reads question words as informational intent", () => {
+    assert.equal(classifyKeywordIntent("how to fix a leaky tap"), "informational");
+    assert.equal(classifyKeywordIntent("what is technical seo"), "informational");
+  });
+
+  it("reads price and near-me words as transactional intent", () => {
+    assert.equal(classifyKeywordIntent("emergency plumber near me"), "transactional");
+    assert.equal(classifyKeywordIntent("plumber cost per hour"), "transactional");
+  });
+
+  it("reads two categories as mixed intent", () => {
+    assert.equal(classifyKeywordIntent("best plumber price"), "mixed");
+  });
+
+  it("defaults a bare topic keyword to informational", () => {
+    assert.equal(classifyKeywordIntent("seo audit"), "informational");
+  });
+});
+
+describe("keywordIntentSignals", () => {
+  it("groups the matched signal words by category", () => {
+    assert.deepEqual(keywordIntentSignals("best cheap plumber"), [
+      { intent: "commercial", words: ["best"] },
+      { intent: "transactional", words: ["cheap"] },
+    ]);
+  });
+
+  it("returns an empty list when nothing matches", () => {
+    assert.deepEqual(keywordIntentSignals("plumber"), []);
   });
 });
