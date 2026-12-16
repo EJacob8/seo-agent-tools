@@ -96,6 +96,21 @@ class PageParserTest(unittest.TestCase):
                        'href="https://example.com/feed">')
         self.assertEqual(p.canonical, "")
 
+    def test_valueless_meta_and_link_attrs_do_not_crash(self):
+        # HTMLParser reports a valueless attribute as None; calling
+        # .lower() on it used to crash the whole audit, and a later
+        # real description/canonical on the same page was never read.
+        p = self.parse('<meta name><link rel>'
+                       '<meta name="description" content="Real desc.">'
+                       '<link rel="canonical" href="https://example.com/">')
+        self.assertEqual(p.meta_desc, "Real desc.")
+        self.assertEqual(p.canonical, "https://example.com/")
+
+    def test_valueless_content_and_href_stay_empty_strings(self):
+        p = self.parse('<meta name="description"><link rel="canonical">')
+        self.assertEqual(p.meta_desc, "")
+        self.assertEqual(p.canonical, "")
+
     def test_single_h1(self):
         p = self.parse(PERFECT_PAGE)
         self.assertEqual(p.h1, ["Perfect Heading"])

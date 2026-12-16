@@ -128,7 +128,11 @@ class PageParser(HTMLParser):
             return
         if self._template_depth:
             return
-        a = dict(attrs)
+        # HTMLParser reports a valueless attribute (<meta name>,
+        # <link rel>) as None, not "". Normalise to "" so the
+        # .lower() checks below cannot crash the whole audit on
+        # such markup, and content/href never become None.
+        a = {name: value or "" for name, value in attrs}
         if tag == "svg":
             self._svg_depth += 1
         elif tag == "title" and self._svg_depth:
