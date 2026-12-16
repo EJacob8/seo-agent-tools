@@ -639,3 +639,67 @@ describe("technical analyzer: non-rendered markup", () => {
     assert.equal(checkStatus(result, "Canonical URL"), "warn");
   });
 });
+
+describe("structured data: non-rendered markup", () => {
+  const GHOST_PAGE =
+    `<!doctype html><html><head><title>T</title>\n` +
+    `<!-- <script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","headline":"Ghost"}</script> -->\n` +
+    `<template><script type="application/ld+json">{"@type":"Product","name":"Ghost product"}</script></template>\n` +
+    `</head><body><h1>Hi</h1></body></html>`;
+
+  it("does not count JSON-LD inside a comment or a <template> (#202)", async (t) => {
+    t.after(installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: GHOST_PAGE } })));
+    const result = await runSeoCheck("schema", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "JSON-LD present"), "fail");
+    assert.equal(checkStatus(result, "Schema types found"), "warn");
+    assert.doesNotMatch(result.summary, /Article|Product/);
+  });
+
+  it("still reads real JSON-LD next to inert copies, including a `<!--` in its text", async (t) => {
+    const body = GHOST_PAGE.replace(
+      "</head>",
+      `<script type="application/ld+json; charset=utf-8">{"@context":"https://schema.org","@type":"Person","name":"<!-- not a comment -->"}</script></head>`,
+    );
+    t.after(installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body } })));
+    const result = await runSeoCheck("schema", { url: `${ORIGIN}/` });
+    const present = result.checks.find((c) => c.label === "JSON-LD present");
+    assert.equal(present?.status, "pass");
+    assert.match(present?.detail ?? "", /^1 JSON-LD block found/);
+    assert.equal(checkStatus(result, "JSON-LD is valid JSON"), "pass");
+    assert.deepEqual(result.items, [{ label: "Person", value: "JSON-LD", status: "pass" }]);
+  });
+
+  it("does not count microdata inside a comment or a <template>", async () => {
+    const body =
+      `<!doctype html><html><head><title>T</title></head><body>` +
+      `<!-- <div itemscope itemtype="https://schema.org/Product"></div> -->` +
+      `<template><div itemscope itemtype="https://schema.org/Offer"></div></template>` +
+      `<h1>Hi</h1></body></html>`;
+    const live = body.replace("<!-- ", "").replace(" -->", "");
+    for (const [page, detail] of [[body, /^No schema\.org microdata/], [live, /^1 element/]] as const) {
+      const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } }));
+      try {
+        const result = await runSeoCheck("schema", { url: `${ORIGIN}/` });
+        assert.match(result.checks.find((c) => c.label === "Microdata")?.detail ?? "", detail);
+      } finally {
+        restore();
+      }
+    }
+  });
+
+  it("gives the Local SEO and Competitor checks no types from inert JSON-LD", async (t) => {
+    const body = GHOST_PAGE.replace('"Product"', '"LocalBusiness"');
+    t.after(
+      installFetchStub(
+        goodPageRoutes({
+          [`${ORIGIN}/`]: { status: 200, body },
+          "https://example.org/": { status: 200, body: SCHEMA_GOOD_HTML },
+        }),
+      ),
+    );
+    const local = await runSeoCheck("local", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(local, "LocalBusiness schema"), "fail");
+    const competitor = await runSeoCheck("competitor", { url: `${ORIGIN}/`, url2: "https://example.org/" });
+    assert.equal(competitor.compare?.rows.find((r) => r.label === "Schema types")?.a, "0");
+  });
+});

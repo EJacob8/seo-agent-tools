@@ -1009,11 +1009,26 @@ function isJsonLdScript(attrs: string): boolean {
   return type.split(";")[0].trim().toLowerCase() === "application/ld+json";
 }
 
+/**
+ * Remove HTML comments and `<template>` contents, keeping every `<script>`
+ * element. Structured data inside a comment or an inert template never
+ * reaches a crawler, but JSON-LD itself lives in `<script>`, which
+ * stripNonRenderedBlocks also removes (#202). Scripts are matched in the
+ * same pass, so a `<!--` inside a script's text is not taken for a comment,
+ * while a script inside a comment or a template goes with it.
+ */
+function stripInertMarkup(html: string): string {
+  return html.replace(
+    /<script\b[^>]*>[\s\S]*?<\/script\s*>|<!--[\s\S]*?-->|<template\b[^>]*>[\s\S]*?<\/template\s*>/gi,
+    (block) => (/^<script/i.test(block) ? block : " "),
+  );
+}
+
 function readJsonLd(html: string) {
   const parsed: unknown[] = [];
   let blockCount = 0;
   let invalid = 0;
-  for (const [, attrs, inner] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
+  for (const [, attrs, inner] of stripInertMarkup(html).matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
     if (!isJsonLdScript(attrs)) continue;
     blockCount++;
     try {
@@ -1174,7 +1189,7 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
       );
     }
   }
-  const microdata = html.match(/itemtype\s*=\s*["'][^"']*schema\.org[^"']*["']/gi) ?? [];
+  const microdata = stripInertMarkup(html).match(/itemtype\s*=\s*["'][^"']*schema\.org[^"']*["']/gi) ?? [];
   checks.push(
     mk(
       "Microdata",
