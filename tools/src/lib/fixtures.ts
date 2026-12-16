@@ -10,7 +10,7 @@
  * DNS check for example.com, which resolves to a public IP (and a DNS
  * failure is ignored by the guard, so the tests stay green offline too).
  */
-import type { SeoCheckStatus, SeoToolResult } from "./seo-tools";
+import type { FetchResult, SeoCheckStatus, SeoToolResult } from "./seo-tools";
 
 export const ORIGIN = "https://example.com";
 
@@ -186,9 +186,88 @@ export const COMPETITOR_HTML = `<!doctype html>
 <html><head><title>Competitor</title></head>
 <body><p>We sell things online and ship them fast to your door every day.</p></body></html>`;
 
+/** Broken heading outline: 2 H1s, H1->H3 level skip, empty H3, and >100-char H3. */
+export const HEADINGS_BROKEN_HTML = `<!doctype html>
+<html><head><title>Headings issues</title></head>
+<body>
+<h1>First Main Heading</h1>
+<h1>Competing Second Main Heading</h1>
+<h3>Skipped H2 straight to H3</h3>
+<h3></h3>
+<h3>${"This heading is intentionally stuffed with far too many words so that it runs well past one hundred characters in length."}</h3>
+</body></html>`;
+
+const EASY_PROSE =
+  "Short clear sentences help every reader understand the topic fast. Simple words make the guide easy to scan on a phone. ";
+
+/** ~420 words of short, plain-English prose that passes every readability check. */
+export const READABILITY_EASY_HTML = `<!doctype html>
+<html><head><title>Clear Guide</title></head>
+<body><h1>Clear Guide</h1><p>${EASY_PROSE.repeat(20)}</p></body></html>`;
+
+/** Thin, academic-density prose (<100 words, >25 words/sentence, low Flesch, high grade). */
+export const READABILITY_DENSE_HTML = `<!doctype html>
+<html><head><title>Dense Prose</title></head>
+<body><p>The conceptualization of interdisciplinary methodological frameworks within contemporary organizational infrastructures necessitates a comprehensive and systematic re-evaluation of pre-existing epistemological assumptions across institutional boundaries while simultaneously operationalizing multidimensional architectural transformations throughout administrative hierarchies.</p></body></html>`;
+
+/** Overlong title (>640px) and under-length description (<70 chars) for SERP truncation checks. */
+export const SERP_TRUNCATED_HTML = `<!doctype html>
+<html><head>
+<title>Comprehensive Enterprise Technical SEO Audit Checklist &amp; Website Optimization Guide for Modern Engineering Teams</title>
+<meta name="description" content="Too short to fill the snippet.">
+</head><body><h1>SERP Test</h1></body></html>`;
+
+/** Complete set of recommended HTTP security response headers. */
+export const STRICT_SECURITY_HEADERS: Record<string, string> = {
+  "strict-transport-security": "max-age=63072000; includeSubDomains; preload",
+  "content-security-policy": "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "permissions-policy": "camera=(), microphone=(), geolocation=()",
+};
+
+/** Weak outgoing link profile: plain http://, empty image anchor, and >50% nofollow. */
+export const BACKLINKS_WEAK_HTML = `<!doctype html>
+<html><head><title>Weak outgoing links</title></head>
+<body><h1>Partners</h1>
+<a href="http://insecure.example.org/promo" rel="nofollow sponsored"><img src="/banner.png"></a>
+<a href="https://partner.example.net/" rel="nofollow">Partner site</a>
+</body></html>`;
+
+/** Sitemap index pointing at one child sitemap. */
+export const SITEMAP_INDEX_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap><loc>https://example.com/sitemap-posts.xml</loc><lastmod>2026-11-15</lastmod></sitemap>
+</sitemapindex>
+`;
+
 export interface StubRoute {
   status: number;
-  body: string;
+  /** Text, or raw bytes such as a gzipped sitemap. */
+  body: string | Uint8Array<ArrayBuffer>;
+  /** Response headers. A stubbed body has no Content-Length unless set here. */
+  headers?: Record<string, string>;
+}
+
+export interface MakeFetchOptions {
+  status?: number;
+  headers?: Record<string, string>;
+  finalUrl?: string;
+  ms?: number;
+  redirects?: number;
+}
+
+/** Build a canned `FetchResult` (HTML + headers, zero network/DNS) for direct analyzer tests. */
+export function makeFetchResult(body: string, options: MakeFetchOptions = {}): FetchResult {
+  return {
+    status: options.status ?? 200,
+    headers: new Headers(options.headers),
+    body,
+    finalUrl: options.finalUrl ?? `${ORIGIN}/`,
+    ms: options.ms ?? 42,
+    redirects: options.redirects ?? 0,
+  };
 }
 
 /**
@@ -201,7 +280,7 @@ export function installFetchStub(routes: Record<string, StubRoute>): () => void 
     const url = String(input instanceof Request ? input.url : input);
     const route = routes[url];
     if (!route) return new Response("Not found", { status: 404 });
-    return new Response(route.body, { status: route.status });
+    return new Response(route.body, { status: route.status, headers: route.headers });
   }) as typeof fetch;
   return () => {
     globalThis.fetch = original;

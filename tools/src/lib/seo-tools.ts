@@ -12,6 +12,7 @@
 
 import { lookup } from "node:dns/promises";
 import net from "node:net";
+import { constants as zlibConstants, createGunzip } from "node:zlib";
 
 export type SeoToolId =
   | "technical"
@@ -31,7 +32,8 @@ export type SeoToolId =
   | "readability"
   | "serp-preview"
   | "security-headers"
-  | "hreflang";
+  | "hreflang"
+  | "keyword-traffic";
 
 export const SEO_TOOL_IDS: SeoToolId[] = [
   "technical",
@@ -52,6 +54,7 @@ export const SEO_TOOL_IDS: SeoToolId[] = [
   "serp-preview",
   "security-headers",
   "hreflang",
+  "keyword-traffic",
 ];
 
 export type SeoCheckStatus = "pass" | "warn" | "fail";
@@ -242,17 +245,59 @@ export async function assertSafeUrl(u: URL): Promise<string | null> {
 
 export class SeoFetchError extends Error {}
 
-interface FetchResult {
+export interface FetchResult {
   status: number;
   headers: Headers;
   body: string;
   finalUrl: string;
   ms: number;
   redirects: number;
+  /** With `measureOnly`, the body bytes read off the wire (see fetchSafe). */
+  bytes?: number;
 }
 
-/** Fetch with manual redirect following; every hop is SSRF-checked. */
-export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<FetchResult> {
+interface FetchSafeOptions {
+  /**
+   * Count the body's bytes instead of decoding it, stopping once more than
+   * `maxBody` bytes have arrived; `body` is left empty. A response that
+   * declares a positive Content-Length is not read at all. Used to weigh
+   * image files without keeping them (#203).
+   */
+  measureOnly?: boolean;
+}
+
+/** True when `bytes` start with the gzip magic number (1f 8b). */
+function isGzip(bytes: Uint8Array): boolean {
+  return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+/**
+ * Decompress a gzip file to text, stopping at `maxChars`. A truncated stream
+ * (the compressed body was capped) yields what it has; a corrupt one throws.
+ */
+async function gunzipText(data: Uint8Array, maxChars: number): Promise<string> {
+  const gunzip = createGunzip({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
+  gunzip.end(data);
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of gunzip) {
+    text += decoder.decode(chunk as Uint8Array, { stream: true });
+    if (text.length > maxChars) {
+      gunzip.destroy();
+      return text.slice(0, maxChars);
+    }
+  }
+  return text + decoder.decode();
+}
+
+/**
+ * Fetch with manual redirect following; every hop is SSRF-checked.
+ *
+ * A body that is a gzip file (a `sitemap.xml.gz` served as is, detected by
+ * its magic bytes rather than the URL) is decompressed before it is returned.
+ * HTTP `Content-Encoding: gzip` is already undone by `fetch` itself.
+ */
+export async function fetchSafe(input: string, maxBody = MAX_BODY, opts: FetchSafeOptions = {}): Promise<FetchResult> {
   let current = input;
   let redirects = 0;
   const start = Date.now();
@@ -288,14 +333,52 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<Fetc
         continue;
       }
     }
+    if (opts.measureOnly) {
+      let bytes = 0;
+      try {
+        if (res.body && !(Number(res.headers.get("content-length")) > 0)) {
+          const reader = res.body.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes += value.length;
+            if (bytes > maxBody) {
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+          }
+        } else {
+          await res.body?.cancel().catch(() => undefined);
+        }
+      } catch {
+        // keep the count so far
+      }
+      return { status: res.status, headers: res.headers, body: "", bytes, finalUrl: current, ms: Date.now() - start, redirects };
+    }
     let body = "";
     try {
       if (res.body) {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
+        let gzipped: Uint8Array[] | null = null;
+        let gzippedBytes = 0;
+        let first = true;
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (first) {
+            first = false;
+            if (isGzip(value)) gzipped = [];
+          }
+          if (gzipped) {
+            gzipped.push(value);
+            gzippedBytes += value.length;
+            if (gzippedBytes > maxBody) {
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+            continue;
+          }
           body += decoder.decode(value, { stream: true });
           if (body.length > maxBody) {
             body = body.slice(0, maxBody);
@@ -303,7 +386,8 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<Fetc
             break;
           }
         }
-        body += decoder.decode();
+        if (gzipped) body = await gunzipText(Buffer.concat(gzipped), maxBody);
+        else body += decoder.decode();
       } else {
         body = (await res.text()).slice(0, maxBody);
       }
@@ -315,9 +399,13 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY): Promise<Fetc
 }
 
 /** fetchSafe that never throws — returns null on any failure. */
-async function fetchSafeOrNull(input: string, maxBody = MAX_BODY): Promise<FetchResult | null> {
+async function fetchSafeOrNull(
+  input: string,
+  maxBody = MAX_BODY,
+  opts: FetchSafeOptions = {},
+): Promise<FetchResult | null> {
   try {
-    return await fetchSafe(input, maxBody);
+    return await fetchSafe(input, maxBody, opts);
   } catch {
     return null;
   }
@@ -338,9 +426,14 @@ export function normalizeUrl(input: string): string | null {
 
 /* ---------------- tiny HTML helpers (no dependencies) ---------------- */
 
+// Attribute text for one tag. A `>` inside a single- or double-quoted
+// attribute value is data, not the end of the tag, so quoted values are
+// consumed whole instead of stopping the scan at the first `>`.
+const TAG_ATTRS = String.raw`(?:[^>"']+|"[^"]*"|'[^']*')*`;
+
 function stripTags(s: string): string {
   return s
-    .replace(/<[^>]*>/g, " ")
+    .replace(/<(?:[^>"']+|"[^"]*"|'[^']*')*>/g, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
@@ -351,39 +444,40 @@ function stripTags(s: string): string {
     .trim();
 }
 
+// Same non-rendered blocks as the headings and readability helpers: comments,
+// script, style, noscript, inert <template> content and SVG labels.
 function visibleText(html: string): string {
-  const noScripts = html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ");
-  return stripTags(noScripts);
+  return stripTags(stripNonRenderedBlocks(html));
 }
 
 function attr(tag: string, name: string): string | null {
-  const m = tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
+  // Exact attribute names only: require whitespace before the name so
+  // data-src/data-alt/data-href are not read as src/alt/href (a hyphen is
+  // a non-word character, so \b would match inside data-* names). Asking
+  // for "data-src" itself still works — the full name follows whitespace.
+  const m = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
   return m ? (m[1] ?? m[2] ?? m[3] ?? "") : null;
 }
 
 function allTags(html: string, name: string): string[] {
-  return html.match(new RegExp(`<${name}\\b[^>]*>`, "gi")) ?? [];
+  return html.match(new RegExp(`<${name}\\b${TAG_ATTRS}>`, "gi")) ?? [];
 }
 
 function tagContents(html: string, name: string): string[] {
   const out: string[] = [];
-  const re = new RegExp(`<${name}\\b[^>]*>([\\s\\S]*?)</${name}>`, "gi");
+  const re = new RegExp(`<${name}\\b${TAG_ATTRS}>([\\s\\S]*?)</${name}>`, "gi");
   let m: RegExpExecArray | null;
   while ((m = re.exec(html))) out.push(stripTags(m[1]));
   return out;
 }
 
 function getTitle(html: string): string | null {
-  const t = tagContents(html, "title")[0];
+  const t = tagContents(stripNonRenderedBlocks(html), "title")[0];
   return t ? t : null;
 }
 
 function getMeta(html: string, key: string, byProperty = false): string | null {
-  for (const tag of allTags(html, "meta")) {
+  for (const tag of allTags(stripNonRenderedBlocks(html), "meta")) {
     const k = byProperty ? attr(tag, "property") : attr(tag, "name");
     if (k && k.toLowerCase() === key.toLowerCase()) return attr(tag, "content");
   }
@@ -391,7 +485,7 @@ function getMeta(html: string, key: string, byProperty = false): string | null {
 }
 
 function getCanonical(html: string): string | null {
-  for (const tag of allTags(html, "link")) {
+  for (const tag of allTags(stripNonRenderedBlocks(html), "link")) {
     const rel = attr(tag, "rel");
     if (rel && rel.toLowerCase().split(/\s+/).includes("canonical")) return attr(tag, "href");
   }
@@ -484,9 +578,10 @@ export function collectImages(html: string, base: string): ImgInfo[] {
   // Walk <picture> blocks and standalone <img> tags in document order so a
   // picture's <source> candidates are credited to the <img> inside it,
   // while alt/dimensions/lazy keep reading from that <img> as before.
-  const re = /<picture\b[^>]*>[\s\S]*?<\/picture>|<img\b[^>]*>/gi;
+  const re = /<picture\b(?:[^>"']+|"[^"]*"|'[^']*')*>[\s\S]*?<\/picture>|<img\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi;
+  const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
+  while ((m = re.exec(renderedHtml))) {
     const block = m[0];
     const isPicture = /^<picture\b/i.test(block);
     const tag = isPicture ? allTags(block, "img")[0] : block;
@@ -549,7 +644,7 @@ function countLinks(html: string, finalUrl: string): { internal: number; externa
   let internal = 0;
   let external = 0;
   const origin = new URL(finalUrl).origin;
-  for (const tag of allTags(html, "a")) {
+  for (const tag of allTags(stripNonRenderedBlocks(html), "a")) {
     const href = attr(tag, "href");
     if (!href || href.startsWith("#") || /^(mailto|tel|javascript):/i.test(href)) continue;
     try {
@@ -837,10 +932,12 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
   // Resource count (competitor study): render-blocking weight is the
   // cheapest performance proxy available without a browser — count
   // the script / stylesheet / image requests the HTML declares.
+  // Count via allTags()+attr(): a lazy quoted-attribute scan for src/rel
+  // backtracks catastrophically on pages with many script tags.
   const resourceCount =
-    (html.match(/<script\b[^>]*\bsrc\s*=/gi) ?? []).length +
-    (html.match(/<link\b[^>]*\brel\s*=\s*["'][^"']*stylesheet/gi) ?? []).length +
-    (html.match(/<img\b[^>]*\bsrc\s*=/gi) ?? []).length;
+    allTags(html, "script").filter((t) => attr(t, "src") !== null).length +
+    allTags(html, "link").filter((t) => (attr(t, "rel") ?? "").toLowerCase().includes("stylesheet")).length +
+    allTags(html, "img").filter((t) => attr(t, "src") !== null).length;
   checks.push(
     mk(
       "Resource requests (HTML-declared)",
@@ -872,7 +969,7 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
       2,
     ),
   );
-  const h1s = tagContents(html, "h1");
+  const h1s = tagContents(stripNonRenderedBlocks(html), "h1");
   checks.push(
     mk(
       "H1 heading",
@@ -953,19 +1050,45 @@ interface TypedSchemaNode {
   node: Record<string, unknown>;
 }
 
+// A script `type` is a MIME type: its essence is case-insensitive and it may
+// carry parameters, so `Application/LD+JSON`, ` application/ld+json ` and
+// `application/ld+json; charset=utf-8` are JSON-LD too (as in BotView). The
+// attribute may also be unquoted.
+function isJsonLdScript(attrs: string): boolean {
+  const m = attrs.match(/(?:^|\s)type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+  const type = m ? (m[1] ?? m[2] ?? m[3] ?? "") : "";
+  return type.split(";")[0].trim().toLowerCase() === "application/ld+json";
+}
+
+/**
+ * Remove HTML comments and `<template>` contents, keeping every `<script>`
+ * element. Structured data inside a comment or an inert template never
+ * reaches a crawler, but JSON-LD itself lives in `<script>`, which
+ * stripNonRenderedBlocks also removes (#202). Scripts are matched in the
+ * same pass, so a `<!--` inside a script's text is not taken for a comment,
+ * while a script inside a comment or a template goes with it.
+ */
+function stripInertMarkup(html: string): string {
+  return html.replace(
+    /<script\b[^>]*>[\s\S]*?<\/script\s*>|<!--[\s\S]*?-->|<template\b[^>]*>[\s\S]*?<\/template\s*>/gi,
+    (block) => (/^<script/i.test(block) ? block : " "),
+  );
+}
+
 function readJsonLd(html: string) {
-  const blocks = html.match(/<script[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) ?? [];
   const parsed: unknown[] = [];
+  let blockCount = 0;
   let invalid = 0;
-  for (const block of blocks) {
-    const inner = block.replace(/<script[^>]*>/i, "").replace(/<\/script>/i, "").trim();
+  for (const [, attrs, inner] of stripInertMarkup(html).matchAll(/<script\b((?:[^>"']+|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/gi)) {
+    if (!isJsonLdScript(attrs)) continue;
+    blockCount++;
     try {
-      parsed.push(JSON.parse(inner));
+      parsed.push(JSON.parse(inner.trim()));
     } catch {
       invalid++;
     }
   }
-  return { blockCount: blocks.length, parsed, invalid };
+  return { blockCount, parsed, invalid };
 }
 
 function collectSchemaNodes(parsed: unknown[]): TypedSchemaNode[] {
@@ -1117,7 +1240,7 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
       );
     }
   }
-  const microdata = html.match(/itemtype\s*=\s*["'][^"']*schema\.org[^"']*["']/gi) ?? [];
+  const microdata = stripInertMarkup(html).match(/itemtype\s*=\s*["'][^"']*schema\.org[^"']*["']/gi) ?? [];
   checks.push(
     mk(
       "Microdata",
@@ -1150,7 +1273,7 @@ function extractLocs(xml: string): string[] {
   // values are. Mirrors the BotView parse_sitemap() fix (issue #149).
   const out: string[] = [];
   for (const m of xml.matchAll(
-    /<(?:[\w.-]+:)?loc(?:\s[^>]*)?>(?:<!\[CDATA\[([\s\S]*?)\]\]>|([^<]*))<\/(?:[\w.-]+:)?loc>/gi,
+    /<(?:[\w.-]+:)?loc(?:\s(?:[^>"']+|"[^"]*"|'[^']*')*)?>(?:<!\[CDATA\[([\s\S]*?)\]\]>|([^<]*))<\/(?:[\w.-]+:)?loc>/gi,
   )) {
     const url = (m[1] ?? decodeHtmlEntities(m[2] ?? "")).trim();
     if (url) out.push(url);
@@ -1368,7 +1491,7 @@ async function analyzeMetaTags(url: string, page: FetchResult): Promise<SeoToolR
   const charset = charsetTag ? attr(charsetTag, "charset") : getMeta(html, "content-type");
   add("Charset", charset);
   add("Favicon", getFavicon(html), 1, "warn");
-  const langTag = html.match(/<html\b[^>]*>/i)?.[0];
+  const langTag = html.match(/<html\b(?:[^>"']+|"[^"]*"|'[^']*')*>/i)?.[0];
   const lang = langTag ? attr(langTag, "lang") : null;
   add("Language (html lang)", lang, 1, "warn");
   const fails = failCount(checks);
@@ -1538,8 +1661,9 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
   checks.push(
     mk("Semantic HTML structure", semantic.length >= 3 ? "pass" : semantic.length > 0 ? "warn" : "fail", `Semantic landmarks found: ${semantic.map((s) => s.slice(1)).join(", ") || "none"}. Landmarks help machines segment and quote content.`),
   );
-  const h1s = tagContents(html, "h1");
-  const h2s = tagContents(html, "h2");
+  const headingHtml = stripNonRenderedBlocks(html);
+  const h1s = tagContents(headingHtml, "h1");
+  const h2s = tagContents(headingHtml, "h2");
   checks.push(
     mk(
       "Clear headings to quote",
@@ -1563,6 +1687,9 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
 }
 
 /* ---------------- 8. Image SEO ---------------- */
+
+/** An image over this many bytes fails the weight check (warn past 200 KB). */
+const IMAGE_WEIGHT_FAIL_BYTES = 500_000;
 
 async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolResult> {
   const images = collectImages(page.body, page.finalUrl);
@@ -1612,12 +1739,19 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
   // Fetch the actual files (competitor study, 2026-11-30): the audit
   // used to trust the markup alone, so a 404 image or a 2 MB hero
   // scored exactly like a healthy one. Up to 12 unique http(s) srcs.
+  // A file served without Content-Length (chunked, most CDNs and image
+  // proxies) is weighed by counting its bytes, up to just past the 500 KB
+  // fail line, without keeping them: the old 1 KB text read made every such
+  // image look 1 KB, so the weight check never fired on it (#203).
   const uniqueSrcs = [...new Set(images.map((i) => i.src))]
     .filter((s) => s.length > 0 && s !== page.finalUrl && /^https?:\/\//i.test(s))
     .slice(0, 12);
   if (uniqueSrcs.length > 0) {
     const fetched = await Promise.all(
-      uniqueSrcs.map(async (src) => ({ src, res: await fetchSafeOrNull(src, 1024) })),
+      uniqueSrcs.map(async (src) => ({
+        src,
+        res: await fetchSafeOrNull(src, IMAGE_WEIGHT_FAIL_BYTES, { measureOnly: true }),
+      })),
     );
     const broken = fetched.filter((f) => !f.res || f.res.status >= 400);
     checks.push(
@@ -1632,18 +1766,21 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
     );
     const sized = fetched
       .filter((f) => f.res && f.res.status < 400)
-      .map((f) => ({
-        src: f.src,
-        size: Number(f.res!.headers.get("content-length")) || Buffer.byteLength(f.res!.body),
-      }));
+      .map((f) => {
+        const declared = Number(f.res!.headers.get("content-length"));
+        const bytes = f.res!.bytes ?? 0;
+        // Reading stopped past the fail line, so the file is at least this big.
+        return { src: f.src, size: declared || bytes, capped: !declared && bytes > IMAGE_WEIGHT_FAIL_BYTES };
+      });
+    const kb = (s: { size: number; capped: boolean }) => `${Math.round(s.size / 1024)}${s.capped ? "+" : ""} KB`;
     const oversized = sized.filter((s) => s.size > 200_000);
     checks.push(
       mk(
         "Image file weight",
-        oversized.length === 0 ? "pass" : oversized.some((s) => s.size > 500_000) ? "fail" : "warn",
+        oversized.length === 0 ? "pass" : oversized.some((s) => s.size > IMAGE_WEIGHT_FAIL_BYTES) ? "fail" : "warn",
         oversized.length === 0
           ? `No sampled image exceeds 200 KB${sized.length ? ` (largest: ${Math.round(Math.max(...sized.map((s) => s.size)) / 1024)} KB)` : ""}.`
-          : `${oversized.length} sampled image(s) exceed 200 KB: ${oversized.slice(0, 3).map((s) => `${Math.round(s.size / 1024)} KB`).join(", ")} — oversized images are the top page-weight cause on most sites.`,
+          : `${oversized.length} sampled image(s) exceed 200 KB: ${oversized.slice(0, 3).map(kb).join(", ")} — oversized images are the top page-weight cause on most sites.`,
         2,
       ),
     );
@@ -1676,9 +1813,10 @@ export interface LinkInfo {
 export function collectLinks(html: string, finalUrl: string): LinkInfo[] {
   const out: LinkInfo[] = [];
   const origin = new URL(finalUrl).origin;
-  const re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  const re = /<a\b((?:[^>"']+|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/a>/gi;
+  const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
+  while ((m = re.exec(renderedHtml))) {
     const tag = `<a${m[1]}>`;
     const href = attr(tag, "href");
     if (!href || href.startsWith("#") || /^(mailto|tel|javascript):/i.test(href)) continue;
@@ -1745,7 +1883,7 @@ async function analyzeLocal(url: string, page: FetchResult): Promise<SeoToolResu
   if (street) items.push({ label: "Address", value: street + (zip ? `, ${zip}` : ""), status: "pass" });
   const mapsLink =
     /href\s*=\s*["'][^"']*(google\.com\/maps|maps\.google|goo\.gl\/maps|maps\.app\.goo\.gl)/i.test(html) ||
-    /<iframe[^>]*src\s*=\s*["'][^"']*google\.com\/maps\/embed/i.test(html);
+    /<iframe\b(?:[^>"']+|"[^"]*"|'[^']*')*?\bsrc\s*=\s*["'][^"']*google\.com\/maps\/embed/i.test(html);
   checks.push(
     mk("Google Maps link or embed", mapsLink ? "pass" : "warn", mapsLink ? "The page links to or embeds Google Maps — visitors can get directions in one tap." : "No Google Maps link or embedded map found. A directions link is one of the highest-converting elements on a local page."),
   );
@@ -1965,8 +2103,8 @@ function buildProfile(label: string, page: FetchResult): PageProfile {
     titleLen: title?.length ?? 0,
     descLen: desc?.length ?? 0,
     words,
-    h1: tagContents(html, "h1").length,
-    h2: tagContents(html, "h2").length,
+    h1: tagContents(stripNonRenderedBlocks(html), "h1").length,
+    h2: tagContents(stripNonRenderedBlocks(html), "h2").length,
     schemaTypes: [...types].sort(),
     internal: links.internal,
     external: links.external,
@@ -2077,8 +2215,9 @@ async function analyzeBrief(keywordRaw: string, page: FetchResult | null, url: s
   if (page) {
     const html = page.body;
     const title = (getTitle(html) ?? "").toLowerCase();
-    const h1s = tagContents(html, "h1").map((h) => h.toLowerCase());
-    const h2s = tagContents(html, "h2").map((h) => h.toLowerCase());
+    const headingHtml = stripNonRenderedBlocks(html);
+    const h1s = tagContents(headingHtml, "h1").map((h) => h.toLowerCase());
+    const h2s = tagContents(headingHtml, "h2").map((h) => h.toLowerCase());
     const text = visibleText(html);
     currentWords = text ? text.split(/\s+/).filter(Boolean).length : 0;
     const occurrences = kw ? (text.toLowerCase().split(kw).length - 1) : 0;
@@ -2126,6 +2265,135 @@ async function analyzeBrief(keywordRaw: string, page: FetchResult | null, url: s
   return base;
 }
 
+/* ---------------- 19. Keyword traffic ---------------- */
+
+export type KeywordIntent = "informational" | "commercial" | "transactional" | "navigational" | "mixed";
+
+// Intent signal words, from the Keyword Research Agent playbook
+// (agents/SKILL.md): BOFU queries carry cost / price / best / vs /
+// near me / hire; question and guide words mark informational intent.
+const KEYWORD_INTENT_SIGNALS: { intent: KeywordIntent; words: string[] }[] = [
+  { intent: "informational", words: ["how", "what", "why", "when", "where", "guide", "guides", "tutorial", "tips", "examples", "meaning", "definition", "ideas", "steps"] },
+  { intent: "commercial", words: ["best", "top", "review", "reviews", "compare", "comparison", "vs", "versus", "alternative", "alternatives"] },
+  { intent: "transactional", words: ["buy", "price", "pricing", "cost", "costs", "cheap", "discount", "deal", "order", "hire", "quote", "near me"] },
+  { intent: "navigational", words: ["login", "sign in", "download", "official", "app"] },
+];
+
+/** The intent signal words a keyword contains, grouped by category. */
+export function keywordIntentSignals(keyword: string): { intent: KeywordIntent; words: string[] }[] {
+  const kw = ` ${keyword.toLowerCase().trim()} `;
+  return KEYWORD_INTENT_SIGNALS.map(({ intent, words }) => ({
+    intent,
+    words: words.filter((w) => kw.includes(` ${w} `)),
+  })).filter((s) => s.words.length > 0);
+}
+
+/** Search intent read from the keyword's wording alone — no volume data involved. */
+export function classifyKeywordIntent(keyword: string): KeywordIntent {
+  const found = keywordIntentSignals(keyword);
+  if (found.length === 0) return "informational";
+  if (found.length > 1) return "mixed";
+  return found[0].intent;
+}
+
+async function analyzeKeywordTraffic(keywordRaw: string, page: FetchResult | null, url: string): Promise<SeoToolResult> {
+  const keyword = keywordRaw.trim();
+  const kw = keyword.toLowerCase();
+  const cap = keyword.charAt(0).toUpperCase() + keyword.slice(1);
+  const words = keyword.split(/\s+/).filter(Boolean);
+  const intent = classifyKeywordIntent(keyword);
+  const signals = keywordIntentSignals(keyword);
+  const slug = kw.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const checks: WCheck[] = [];
+  checks.push(
+    mk(
+      "Keyword length",
+      words.length >= 2 && words.length <= 4 ? "pass" : "warn",
+      words.length === 1
+        ? `“${keyword}” is a single word — broad head terms are the hardest to rank for and the vaguest to write for. Add a qualifier (audience, place or problem) to make it targetable.`
+        : words.length <= 4
+          ? `“${keyword}” is ${words.length} words — a focused phrase a single page can own.`
+          : `“${keyword}” is ${words.length} words — very specific, so a page can match it exactly, but expect thin demand for the exact phrase; cover its shorter parent topic too.`,
+    ),
+  );
+  const looksLikeUrl = /https?:\/\/|www\./.test(keyword);
+  const badShape = keyword.length > 60 || looksLikeUrl || /[<>\/\\#?=]/.test(keyword);
+  checks.push(
+    mk(
+      "Keyword shape",
+      badShape ? "warn" : "pass",
+      keyword.length > 60
+        ? `The keyword is ${keyword.length} characters — over 60 is unlikely to be typed as one query; shorten it to the core phrase.`
+        : looksLikeUrl
+          ? "That looks like a URL, not a keyword — enter the phrase searchers type, without the domain."
+          : `“${keyword}” reads as a plain search phrase — no URL or markup characters to confuse matching.`,
+    ),
+  );
+  const intentDetail =
+    signals.length > 0
+      ? `Reads as ${intent} intent — signal word(s): ${signals.map((sg) => `${sg.intent} (${sg.words.join(", ")})`).join("; ")}. Match the page type to it: ${intent === "transactional" ? "a service or pricing page" : intent === "commercial" ? "a comparison or best-of page" : intent === "navigational" ? "the brand's own page" : intent === "mixed" ? "one clear page type — mixed signals mean searchers want different things" : "a guide that answers the question"}.`
+      : "No buying, comparison or question signal words — reads as a plain informational topic, so a guide that answers the question is the right page type.";
+  checks.push(mk("Search intent", "pass", intentDetail));
+  let currentWords = 0;
+  let occurrences = 0;
+  let density = "0";
+  if (page) {
+    const html = page.body;
+    const title = (getTitle(html) ?? "").toLowerCase();
+    const h1s = tagContents(html, "h1").map((h) => h.toLowerCase());
+    const h2s = tagContents(html, "h2").map((h) => h.toLowerCase());
+    const meta = (getMeta(html, "description") ?? "").toLowerCase();
+    const text = visibleText(html);
+    currentWords = text ? text.split(/\s+/).filter(Boolean).length : 0;
+    occurrences = kw ? text.toLowerCase().split(kw).length - 1 : 0;
+    density = currentWords ? ((occurrences / currentWords) * 100).toFixed(2) : "0";
+    const first100 = text.split(/\s+/).filter(Boolean).slice(0, 100).join(" ").toLowerCase();
+    checks.push(mk("Keyword in title", title.includes(kw) ? "pass" : "fail", title.includes(kw) ? `The title contains “${keyword}”.` : `The title does not contain “${keyword}” — a page cannot rank for a phrase its title never names.`, 2));
+    checks.push(mk("Keyword in H1", h1s.some((h) => h.includes(kw)) ? "pass" : "fail", h1s.some((h) => h.includes(kw)) ? "The H1 contains the keyword." : `No H1 contains “${keyword}” (H1s found: ${h1s.length}).`, 2));
+    checks.push(mk("Keyword in meta description", meta.includes(kw) ? "pass" : "warn", meta.includes(kw) ? "The meta description names the keyword — the snippet reads as relevant to the query." : "The meta description never names the keyword — the snippet will read as off-topic for this query."));
+    const slugInUrl = slug !== "" && page.finalUrl.toLowerCase().includes(slug);
+    checks.push(mk("Keyword in URL", slugInUrl ? "pass" : "warn", slugInUrl ? `The page URL contains the keyword slug “${slug}”.` : `The page URL does not contain “${slug}” — a keyword-bearing slug is a small, durable ranking signal.`));
+    checks.push(mk("Keyword in H2s", h2s.some((h) => h.includes(kw)) ? "pass" : "warn", h2s.some((h) => h.includes(kw)) ? "At least one H2 contains the keyword." : "No H2 mentions the keyword — weave it into 2–3 section headings naturally."));
+    checks.push(mk("Keyword in first 100 words", first100.includes(kw) ? "pass" : "warn", first100.includes(kw) ? "The keyword appears in the first 100 words — readers and crawlers meet it immediately." : "The keyword never appears in the first 100 words — open with the topic instead of burying it."));
+    checks.push(
+      mk("Keyword density", occurrences > 0 && Number(density) <= 2.5 ? "pass" : occurrences === 0 ? "fail" : "warn", `“${keyword}” appears ${occurrences} time(s) in ${currentWords.toLocaleString()} words (${density}% density). 0.5–2% is a natural range; never stuff.`),
+    );
+    checks.push(
+      mk("Current word count", currentWords >= 800 ? "pass" : currentWords >= 300 ? "warn" : "fail", `The page has ${currentWords.toLocaleString()} words. Thin pages rarely win a contested keyword — depth is how you out-cover the pages already ranking.`),
+    );
+  } else {
+    checks.push(mk("Mode", "warn", "Keyword-only check — no URL was provided, so no live ranking signals were measured. Add your page URL to check the keyword against your live page."));
+  }
+  const items: SeoResultItem[] = [
+    { label: "Target keyword", value: keyword },
+    { label: "Detected intent", value: signals.length > 0 ? `${intent} (${signals.map((sg) => sg.words.join(", ")).join(", ")})` : `${intent} (no signal words)` },
+    { label: "Keyword length", value: `${words.length} word(s), ${keyword.length} characters` },
+    { label: "Suggested title", value: `${cap}: The Complete Guide` },
+    { label: "Suggested H1", value: cap },
+    { label: "Search volume", value: "Not reported — this repo has no keyword-volume API, and figures are never guessed. Judge demand by intent and specificity, then verify in Search Console." },
+  ];
+  if (page) {
+    items.push({ label: "Occurrences on page", value: `${occurrences} in ${currentWords.toLocaleString()} words (${density}% density)` });
+  }
+  const base: SeoToolResult = {
+    tool: "keyword-traffic",
+    url: url || keyword,
+    finalUrl: page ? page.finalUrl : "",
+    fetchedAt: new Date().toISOString(),
+    score: 0,
+    checks: [],
+    summary: page
+      ? `“${keyword}” (${intent} intent): ${occurrences} mention(s) across ${currentWords.toLocaleString()} words (${density}% density) — ${failCount(checks) === 0 ? "the page is set up for this keyword." : `${failCount(checks)} check(s) need work — see below.`}`
+      : `“${keyword}” reads as ${intent} intent. No URL was provided, so this is a keyword-only read — add your page URL for the live ranking-signal checks.`,
+    items,
+  };
+  const max = checks.reduce((s, c) => s + c.weight, 0);
+  const got = checks.reduce((s, c) => s + c.weight * c.earned, 0);
+  base.score = max ? Math.round((got / max) * 100) : 70;
+  base.checks = checks.map(({ label, status, detail }) => ({ label, status, detail }));
+  return base;
+}
+
 /* ---------------- dispatcher ---------------- */
 
 export interface SeoCheckInput {
@@ -2142,13 +2410,13 @@ export interface HeadingInfo {
 }
 
 function stripNonRenderedBlocks(html: string): string {
-  return html.replace(/<!--[\s\S]*?-->|<(script|style|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ");
+  return html.replace(/<!--[\s\S]*?-->|<(script|style|noscript|template|svg)\b(?:[^>"']+|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi, " ");
 }
 
 export function collectHeadings(html: string): HeadingInfo[] {
   const headingHtml = stripNonRenderedBlocks(html);
   const out: HeadingInfo[] = [];
-  const re = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
+  const re = /<h([1-6])\b(?:[^>"']+|"[^"]*"|'[^']*')*>([\s\S]*?)<\/h\1>/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(headingHtml))) {
     out.push({ level: Number(m[1]), text: stripTags(m[2]).replace(/\s+/g, " ").trim() });
@@ -2224,7 +2492,7 @@ async function analyzeHeadings(url: string, page: FetchResult): Promise<SeoToolR
 /* ---------------- 15. Readability ---------------- */
 
 export function extractVisibleText(html: string): string {
-  const noBlocks = html.replace(/<(script|style|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+  const noBlocks = html.replace(/<(script|style|noscript|template|svg)\b(?:[^>"']+|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1>/gi, " ");
   return stripTags(noBlocks)
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
@@ -2328,21 +2596,19 @@ export function detectNonEnglishText(text: string, lang?: string | null): boolea
 }
 
 export function extractPageLanguage(html: string): string | null {
-  const htmlTag = html.match(/<html\b[^>]*>/i)?.[0];
+  const htmlTag = html.match(/<html\b(?:[^>"']+|"[^"]*"|'[^']*')*>/i)?.[0];
   const exactAttr = (tag: string, name: string): string | null => {
     const m = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
     return m ? m[1] ?? m[2] ?? m[3] ?? null : null;
   };
   const lang = htmlTag ? exactAttr(htmlTag, "lang") ?? exactAttr(htmlTag, "xml:lang") : null;
   if (lang) return lang;
-  const metaRe = /<meta\b[^>]*>/gi;
+  const metaRe = /<meta\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi;
   let m: RegExpExecArray | null;
   while ((m = metaRe.exec(html))) {
-    // Exact attribute names only: attr()'s word-boundary match would read
-    // data-content as content (and data-name as name).
-    const name = (exactAttr(m[0], "name") ?? exactAttr(m[0], "http-equiv") ?? "").toLowerCase();
+    const name = (attr(m[0], "name") ?? attr(m[0], "http-equiv") ?? "").toLowerCase();
     if (name === "language" || name === "content-language") {
-      return exactAttr(m[0], "content");
+      return attr(m[0], "content");
     }
   }
   return null;
@@ -2356,6 +2622,75 @@ export function countSyllables(word: string): number {
   return Math.max(1, groups ? groups.length : 1);
 }
 
+/**
+ * Spanish syllable counter. Spanish vowel groups follow different rules
+ * from English: two strong vowels (a, e, o) in a row are a hiatus (two
+ * syllables, e.g. "teatro"), an accented weak vowel (í, ú) breaks a
+ * diphthong ("día", "país"), a trailing y joins the previous vowel
+ * ("rey"), and an intervocalic h acts as a syllable boundary ("prohibir"
+ * is three syllables).
+ */
+export function countSyllablesEs(word: string): number {
+  const w = word.toLowerCase().replace(/[^a-záéíóúüñ]/g, "");
+  if (!w) return 0;
+  const vowels = "aeiouáéíóúü";
+  const strong = "aeoáéó";
+  let count = 0;
+  let inGroup = false;
+  let prevStrong = false;
+  let prevWeakAccented = false;
+  const chars = [...w];
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    // A trailing y after a vowel joins the diphthong: rey, hoy, buey.
+    if (ch === "y" && i === chars.length - 1 && inGroup) continue;
+    if (!vowels.includes(ch)) {
+      inGroup = false;
+      prevStrong = false;
+      prevWeakAccented = false;
+      continue;
+    }
+    const weakAccented = ch === "í" || ch === "ú";
+    const isStrong = strong.includes(ch);
+    if (!inGroup) {
+      count++;
+    } else if (weakAccented || prevWeakAccented) {
+      // An accented weak vowel breaks the diphthong: día, país, río.
+      count++;
+    } else if (isStrong && prevStrong) {
+      // Two strong vowels are a hiatus: teatro, poeta, aéreo.
+      count++;
+    }
+    inGroup = true;
+    prevStrong = isStrong;
+    prevWeakAccented = weakAccented;
+  }
+  return Math.max(1, count);
+}
+
+export type DetectedLanguage = "en" | "es" | "other";
+
+/**
+ * Best-effort language detection for readability calibration. "other" is
+ * text dominated by a non-Latin script (Arabic, CJK, Cyrillic, ...), where
+ * syllable counting is meaningless. "es" is Spanish, signalled by ñ, ¿, ¡
+ * or a high ratio of accented words. Anything else is treated as English.
+ * Accent-free Spanish is indistinguishable from English by this heuristic
+ * and falls back to "en".
+ */
+export function detectTextLanguage(text: string): DetectedLanguage {
+  const letters = text.match(/\p{L}/gu) ?? [];
+  if (letters.length === 0) return "en";
+  const nonLatin = letters.filter((ch) => !/\p{Script=Latin}/u.test(ch)).length;
+  if (nonLatin / letters.length > 0.2) return "other";
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "en";
+  if (/[ñÑ¿¡]/.test(text)) return "es";
+  const accented = words.filter((w) => /[àáâãäåèéêëìíîïòóôõöùúûüýÿ]/i.test(w)).length;
+  if (accented / words.length >= 0.05) return "es";
+  return "en";
+}
+
 export interface ReadabilityStats {
   words: number;
   sentences: number;
@@ -2364,6 +2699,8 @@ export interface ReadabilityStats {
   grade: number;
   avgSentenceWords: number;
   nonEnglish: boolean;
+  /** Detected language of the text: English, Spanish, or non-Latin script. */
+  language: DetectedLanguage;
 }
 
 export function readabilityStats(text: string, lang?: string | null): ReadabilityStats {
@@ -2372,7 +2709,10 @@ export function readabilityStats(text: string, lang?: string | null): Readabilit
     1,
     text.split(/[.!?]+/).filter((s) => s.trim().length > 0).length,
   );
-  const syllables = words.reduce((s, w) => s + countSyllables(w), 0);
+  const primaryLang = lang?.trim().toLowerCase().split(/[-_]/)[0];
+  const language: DetectedLanguage = primaryLang === "es" ? "es" : detectTextLanguage(text);
+  const counter = language === "es" ? countSyllablesEs : countSyllables;
+  const syllables = words.reduce((s, w) => s + counter(w), 0);
   const n = words.length;
   const flesch = n ? 206.835 - 1.015 * (n / sentences) - 84.6 * (syllables / n) : 0;
   const grade = n ? 0.39 * (n / sentences) + 11.8 * (syllables / n) - 15.59 : 0;
@@ -2384,6 +2724,7 @@ export function readabilityStats(text: string, lang?: string | null): Readabilit
     grade: Math.round(grade * 10) / 10,
     avgSentenceWords: n ? Math.round((n / sentences) * 10) / 10 : 0,
     nonEnglish: detectNonEnglishText(text, lang),
+    language,
   };
 }
 
@@ -2406,16 +2747,6 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
       3,
     ),
   );
-  if (stats.nonEnglish) {
-    checks.push(
-      mk(
-        "Language calibration",
-        "warn",
-        "Non-English text detected. Flesch and grade are English-calibrated, so treat them as directional only.",
-        0,
-      ),
-    );
-  }
   checks.push(
     mk(
       "Sentence length",
@@ -2431,6 +2762,20 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
       `Flesch–Kincaid grade ${stats.grade}. Web content that converts usually sits at grade 7–9.`,
     ),
   );
+  if (stats.nonEnglish || stats.language !== "en") {
+    checks.push(
+      mk(
+        "Language calibration",
+        "warn",
+        stats.language === "es"
+          ? "Text detected as Spanish. Syllables use Spanish vowel-group rules, but the Flesch score itself is English-calibrated — treat it as a rough guide, not a precise grade."
+          : stats.language === "other"
+            ? "Text uses a non-Latin script. The Flesch score is English-calibrated and syllable counts are approximate — treat the score as indicative only."
+            : "Non-English text detected. Flesch and grade are English-calibrated, so treat them as directional only.",
+        0,
+      ),
+    );
+  }
   const items: SeoResultItem[] = [
     { label: "Words", value: String(stats.words) },
     { label: "Sentences", value: String(stats.sentences) },
@@ -2438,16 +2783,31 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
     { label: "Grade level", value: String(stats.grade), status: stats.grade <= 9 ? "pass" : stats.grade <= 12 ? "warn" : "fail" },
     { label: "Avg words / sentence", value: String(stats.avgSentenceWords), status: stats.avgSentenceWords <= 20 ? "pass" : "warn" },
   ];
-  if (stats.nonEnglish) {
-    items.push({ label: "Language calibration", value: "English-calibrated", status: "warn" });
+  if (stats.nonEnglish || stats.language !== "en") {
+    items.push({
+      label: "Language",
+      value:
+        stats.language === "es"
+          ? "Spanish (detected)"
+          : stats.language === "other"
+            ? "Non-Latin script (detected)"
+            : "Non-English (detected)",
+      status: "warn",
+    });
   }
-  const languageNote = stats.nonEnglish ? " English-calibrated score; non-English text detected." : "";
   return finish(
     "readability",
     url,
     page,
     checks,
-    `Readability: Flesch ${stats.flesch}/100, grade ${stats.grade}, ${stats.avgSentenceWords} words per sentence over ${stats.words} words.${languageNote}`,
+    `Readability: Flesch ${stats.flesch}/100, grade ${stats.grade}, ${stats.avgSentenceWords} words per sentence over ${stats.words} words.` +
+      (stats.language === "es"
+        ? " Score is English-calibrated; Spanish text detected."
+        : stats.language === "other"
+          ? " Score is English-calibrated; non-Latin text detected."
+          : stats.nonEnglish
+            ? " English-calibrated score; non-English text detected."
+            : ""),
     { items },
   );
 }
@@ -2455,14 +2815,15 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
 /* ---------------- 16. SERP preview ---------------- */
 
 export function extractTitle(html: string): string | null {
-  const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const m = stripNonRenderedBlocks(html).match(/<title\b(?:[^>"']+|"[^"]*"|'[^']*')*>([\s\S]*?)<\/title>/i);
   return m ? stripTags(m[1]).replace(/\s+/g, " ").trim() || null : null;
 }
 
 export function extractMetaDescription(html: string): string | null {
-  const re = /<meta\b[^>]*>/gi;
+  const re = /<meta\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi;
+  const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
+  while ((m = re.exec(renderedHtml))) {
     if ((attr(m[0], "name") ?? "").toLowerCase() === "description") {
       const content = attr(m[0], "content");
       return content ? content.trim() || null : null;
@@ -2602,6 +2963,156 @@ export function collectSecurityHeaders(headers: Headers): SecurityHeaderInfo[] {
   return SECURITY_HEADER_NAMES.map((name) => ({ name, value: headers.get(name) }));
 }
 
+export interface CspGrade {
+  label: string;
+  status: SeoCheckStatus;
+  detail: string;
+  weight: number;
+}
+
+/** Source-list directives whose values are hosts or URLs (CSP3). */
+const CSP_SOURCE_LIST_DIRECTIVES = new Set([
+  "default-src",
+  "script-src",
+  "script-src-elem",
+  "script-src-attr",
+  "style-src",
+  "style-src-elem",
+  "style-src-attr",
+  "img-src",
+  "media-src",
+  "font-src",
+  "connect-src",
+  "worker-src",
+  "frame-src",
+  "child-src",
+  "object-src",
+  "base-uri",
+  "form-action",
+  "manifest-src",
+  "prefetch-src",
+  "frame-ancestors",
+  "navigate-to",
+]);
+
+/** True for a source that allows a broad set of hosts: `*`, a bare scheme (`https:`), or a wildcard host (`https://*.example.com`). */
+function isBroadCspSource(source: string): boolean {
+  return source.includes("*") || /^[a-z][a-z0-9+.-]*:$/.test(source);
+}
+
+/** Parse a Content-Security-Policy value into directive -> sources. */
+function parseContentSecurityPolicy(csp: string): Map<string, string[]> {
+  const directives = new Map<string, string[]>();
+  for (const part of csp.split(";")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const name = tokens[0].toLowerCase();
+    // Browsers ignore later occurrences of a repeated directive.
+    if (directives.has(name)) continue;
+    directives.set(name, tokens.slice(1).map((s) => s.toLowerCase()));
+  }
+  return directives;
+}
+
+/**
+ * Grade a Content-Security-Policy beyond presence (issue #76): a policy of
+ * `default-src * 'unsafe-inline' 'unsafe-eval'` is barely better than none.
+ * Pure helper — covered by unit tests in new-tools.test.ts. Returns no
+ * checks when there is no policy; the presence check already warns then.
+ */
+export function gradeContentSecurityPolicy(csp: string | null, isHttps: boolean): CspGrade[] {
+  if (!csp) return [];
+  const dirs = parseContentSecurityPolicy(csp);
+  // Effective script sources: script-src-elem / script-src-attr fall back to
+  // script-src, then default-src, per the CSP spec. An absent script-src and
+  // default-src leaves scripts unrestricted; an explicitly empty script-src
+  // (`script-src;`) blocks them.
+  const scriptSrc = dirs.get("script-src");
+  const defaultSrc = dirs.get("default-src");
+  const scriptRestricted = scriptSrc !== undefined || defaultSrc !== undefined;
+  const elemSrc = dirs.get("script-src-elem") ?? scriptSrc ?? defaultSrc ?? [];
+  const attrSrc = dirs.get("script-src-attr") ?? scriptSrc ?? defaultSrc ?? [];
+  const scriptSources = [...new Set([...elemSrc, ...attrSrc])];
+  const grades: CspGrade[] = [];
+  // Browsers ignore 'unsafe-inline' when a nonce or hash is present in the
+  // same source list; 'unsafe-eval' is never ignored.
+  const hasNonceOrHash = scriptSources.some(
+    (s) =>
+      s.startsWith("'nonce-") ||
+      s.startsWith("'sha256-") ||
+      s.startsWith("'sha384-") ||
+      s.startsWith("'sha512-"),
+  );
+  const unsafe = scriptSources.filter(
+    (s) => s === "'unsafe-eval'" || (s === "'unsafe-inline'" && !hasNonceOrHash),
+  );
+  grades.push({
+    label: "CSP: no unsafe-inline / unsafe-eval",
+    status: !scriptRestricted || unsafe.length ? "fail" : "pass",
+    detail: !scriptRestricted
+      ? "No script-src or default-src — scripts are unrestricted."
+      : unsafe.length
+        ? `Script sources allow ${[...new Set(unsafe)].join(" and ")} — inline scripts and eval defeat most of what a CSP buys.`
+        : "Script sources allow neither 'unsafe-inline' nor 'unsafe-eval'.",
+    weight: 2,
+  });
+  // Broad sources in any source-list directive, not just script-src.
+  const broadByDirective = [...dirs.entries()]
+    .filter(([name]) => CSP_SOURCE_LIST_DIRECTIVES.has(name))
+    .map(([name, sources]) => ({ name, broad: [...new Set(sources.filter(isBroadCspSource))] }))
+    .filter((d) => d.broad.length > 0);
+  grades.push({
+    label: "CSP: no wildcard sources",
+    status: !scriptRestricted || broadByDirective.length ? "warn" : "pass",
+    detail: !scriptRestricted
+      ? "No script-src or default-src — scripts are unrestricted."
+      : broadByDirective.length
+        ? `${broadByDirective.map((d) => `${d.name} allows ${d.broad.join(", ")}`).join("; ")} — broad sources barely constrain what may load.`
+        : "Source lists name explicit hosts (or 'self' / 'none').",
+    weight: 1,
+  });
+  const missing = ["object-src", "base-uri"].filter((d) => !dirs.has(d));
+  const permissive = (["object-src", "base-uri"] as const)
+    .map((d) => ({ name: d, broad: [...new Set((dirs.get(d) ?? []).filter(isBroadCspSource))] }))
+    .filter((d) => d.broad.length > 0);
+  grades.push({
+    label: "CSP: object-src and base-uri set",
+    status: missing.length || permissive.length ? "warn" : "pass",
+    detail: missing.length
+      ? `Missing ${missing.join(" and ")} — plugins can load and <base> can be hijacked to redirect relative URLs.`
+      : permissive.length
+        ? `${permissive.map((d) => `${d.name} allows ${d.broad.join(", ")}`).join("; ")} — permissive values barely restrict plugins or <base>.`
+        : "object-src and base-uri are both set.",
+    weight: 1,
+  });
+  // Only source-list directives carry content; report-uri / report-to are
+  // destinations, so an http: reporting URL is not a downgrade risk.
+  const httpSources = [...dirs.entries()]
+    .filter(([name]) => CSP_SOURCE_LIST_DIRECTIVES.has(name))
+    .flatMap(([, sources]) => sources)
+    .filter((s) => s === "http:" || s.startsWith("http://"));
+  grades.push({
+    label: "CSP: no insecure http: sources",
+    status: isHttps && httpSources.length ? "fail" : "pass",
+    detail:
+      isHttps && httpSources.length
+        ? `Policy allows ${[...new Set(httpSources)].join(", ")} on an HTTPS page — active content can be downgraded to HTTP.`
+        : "No http: sources to downgrade this page.",
+    weight: 1,
+  });
+  // data: URLs in script sources can carry attacker-supplied scripts.
+  const allowsDataScript = scriptSources.includes("data:");
+  grades.push({
+    label: "CSP: no data: script sources",
+    status: allowsDataScript ? "fail" : "pass",
+    detail: allowsDataScript
+      ? "Script sources allow data: — attacker-supplied data URLs can run as scripts."
+      : "Script sources do not allow data: URLs.",
+    weight: 2,
+  });
+  return grades;
+}
+
 async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<SeoToolResult> {
   const found = new Map(collectSecurityHeaders(page.headers).map((h) => [h.name, h.value]));
   const checks: WCheck[] = [];
@@ -2627,6 +3138,9 @@ async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<S
       2,
     ),
   );
+  for (const grade of gradeContentSecurityPolicy(csp ?? null, isHttps)) {
+    checks.push(mk(grade.label, grade.status, grade.detail, grade.weight));
+  }
   const xcto = (found.get("x-content-type-options") ?? "").toLowerCase();
   checks.push(
     mk(
@@ -2688,7 +3202,7 @@ async function analyzeHreflang(url: string, page: FetchResult): Promise<SeoToolR
   const html = page.body;
   const checks: WCheck[] = [];
   const entries: { lang: string; href: string }[] = [];
-  for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
+  for (const m of html.matchAll(/<link\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi)) {
     const tag = m[0];
     if (!/rel\s*=\s*["'][^"']*alternate/i.test(tag)) continue;
     const lang = tag.match(/hreflang\s*=\s*["']([^"']+)["']/i)?.[1];
@@ -2697,8 +3211,17 @@ async function analyzeHreflang(url: string, page: FetchResult): Promise<SeoToolR
   }
   // HTTP Link header can carry the same annotations.
   const linkHeader = page.headers.get("link") ?? "";
-  for (const m of linkHeader.matchAll(/<([^>]+)>\s*;\s*rel="alternate"\s*;\s*hreflang="([^"]+)"/gi)) {
-    entries.push({ lang: m[2].toLowerCase(), href: m[1] });
+  // Commas inside URI references or quoted parameter values are not separators.
+  for (const m of linkHeader.matchAll(/<([^>]+)>((?:[^",]|"(?:[^"\\]|\\.)*")*)/g)) {
+    const params = new Map<string, string>();
+    for (const p of m[2].matchAll(/;\s*([\w-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s;,]+))/g)) {
+      const name = p[1].toLowerCase();
+      if (!params.has(name)) params.set(name, (p[2] ?? p[3]).replace(/\\(.)/g, "$1"));
+    }
+    const lang = params.get("hreflang");
+    if (lang && params.get("rel")?.toLowerCase().split(/\s+/).includes("alternate")) {
+      entries.push({ lang: lang.toLowerCase(), href: m[1] });
+    }
   }
   checks.push(
     mk(
@@ -2720,13 +3243,14 @@ async function analyzeHreflang(url: string, page: FetchResult): Promise<SeoToolR
         hasDefault ? "An x-default fallback is declared for unmatched languages/regions." : "No x-default entry — users whose language/region matches nothing get an arbitrary version.",
       ),
     );
-    const codeOk = (c: string) => c === "x-default" || /^[a-z]{2,3}(-[a-z]{2})?$/i.test(c);
+    const codeOk = (c: string) =>
+      c === "x-default" || /^[a-z]{2,3}(-[a-z]{4})?(-([a-z]{2}|[0-9]{3}))?$/i.test(c);
     const bad = langs.filter((c) => !codeOk(c));
     checks.push(
       mk(
         "Language codes valid",
         bad.length === 0 ? "pass" : "fail",
-        bad.length === 0 ? "Every hreflang value is a valid ISO 639-1 code with an optional ISO 3166-1 region (or x-default)." : `Invalid hreflang value(s): ${[...new Set(bad)].join(", ")} — Google ignores annotations it cannot parse.`,
+        bad.length === 0 ? "Every hreflang value is a valid BCP 47 language tag (language, optional script subtag, optional region) or x-default." : `Invalid hreflang value(s): ${[...new Set(bad)].join(", ")} — Google ignores annotations it cannot parse.`,
         2,
       ),
     );
@@ -2774,43 +3298,27 @@ function baseResult(tool: SeoToolId, url: string): SeoToolResult {
   return { tool, url, finalUrl: url, fetchedAt: new Date().toISOString(), score: 0, checks: [], summary: "" };
 }
 
-export async function runSeoCheck(tool: SeoToolId, input: SeoCheckInput): Promise<SeoToolResult> {
-  // Content brief: keyword-driven, URL optional.
-  if (tool === "brief") {
+/**
+ * Run a single analyzer directly against an already-fetched `FetchResult`.
+ * Single-page analyzers stay completely free of network/DNS calls when driven
+ * through this entrypoint in tests; multi-fetch analyzers still consult
+ * global `fetch` for secondary resources (/robots.txt, /sitemap.xml, etc.).
+ */
+export async function runAnalyzer(
+  tool: SeoToolId,
+  page: FetchResult | null,
+  input: SeoCheckInput = {},
+): Promise<SeoToolResult> {
+  const rawUrl = (input.url ?? page?.finalUrl ?? "").trim();
+  if (tool === "brief" || tool === "keyword-traffic") {
     const keyword = (input.keyword ?? "").trim();
     if (!keyword) {
-      return { ...baseResult(tool, ""), error: "Enter a keyword to build a brief for." };
+      return { ...baseResult(tool, ""), error: tool === "brief" ? "Enter a keyword to build a brief for." : "Enter a keyword to check traffic signals for." };
     }
-    let page: FetchResult | null = null;
-    const rawUrl = (input.url ?? "").trim();
-    if (rawUrl) {
-      const target = normalizeUrl(rawUrl);
-      if (!target) return { ...baseResult(tool, rawUrl), error: "That URL doesn't look valid — check it and try again." };
-      try {
-        page = await fetchSafe(target);
-      } catch (e) {
-        return { ...baseResult(tool, target), error: e instanceof SeoFetchError ? e.message : "Could not fetch that URL." };
-      }
-      if (page.status >= 400) {
-        return { ...baseResult(tool, target), error: `That URL returned HTTP ${page.status} — a brief needs a live page to analyse.` };
-      }
-    }
-    return analyzeBrief(keyword, page, rawUrl);
+    return tool === "brief" ? analyzeBrief(keyword, page, rawUrl) : analyzeKeywordTraffic(keyword, page, rawUrl);
   }
-
-  const rawUrl = (input.url ?? "").trim();
-  const target = normalizeUrl(rawUrl);
-  if (!target) {
-    return { ...baseResult(tool, rawUrl), error: "That doesn't look like a valid URL. Try something like https://example.com" };
-  }
-  let page: FetchResult;
-  try {
-    page = await fetchSafe(target);
-  } catch (e) {
-    return { ...baseResult(tool, target), error: e instanceof SeoFetchError ? e.message : "Could not fetch that URL." };
-  }
-  if (page.status >= 400 && tool !== "technical") {
-    return { ...baseResult(tool, target), error: `That URL returned HTTP ${page.status}. This checker needs a live page — fix the URL or the page first.` };
+  if (!page) {
+    return { ...baseResult(tool, rawUrl), error: "Could not fetch that URL." };
   }
   switch (tool) {
     case "technical":
@@ -2848,6 +3356,47 @@ export async function runSeoCheck(tool: SeoToolId, input: SeoCheckInput): Promis
     case "hreflang":
       return analyzeHreflang(rawUrl, page);
     default:
-      return { ...baseResult(tool, target), error: "Unknown tool." };
+      return { ...baseResult(tool, page.finalUrl), error: "Unknown tool." };
   }
+}
+
+export async function runSeoCheck(tool: SeoToolId, input: SeoCheckInput): Promise<SeoToolResult> {
+  // Keyword-driven tools: brief and keyword-traffic take a keyword, URL optional.
+  if (tool === "brief" || tool === "keyword-traffic") {
+    const keyword = (input.keyword ?? "").trim();
+    if (!keyword) {
+      return { ...baseResult(tool, ""), error: tool === "brief" ? "Enter a keyword to build a brief for." : "Enter a keyword to check traffic signals for." };
+    }
+    let page: FetchResult | null = null;
+    const rawUrl = (input.url ?? "").trim();
+    if (rawUrl) {
+      const target = normalizeUrl(rawUrl);
+      if (!target) return { ...baseResult(tool, rawUrl), error: "That URL doesn't look valid — check it and try again." };
+      try {
+        page = await fetchSafe(target);
+      } catch (e) {
+        return { ...baseResult(tool, target), error: e instanceof SeoFetchError ? e.message : "Could not fetch that URL." };
+      }
+      if (page.status >= 400) {
+        return { ...baseResult(tool, target), error: `That URL returned HTTP ${page.status} — ${tool === "brief" ? "a brief" : "a traffic check"} needs a live page to analyse.` };
+      }
+    }
+    return runAnalyzer(tool, page, input);
+  }
+
+  const rawUrl = (input.url ?? "").trim();
+  const target = normalizeUrl(rawUrl);
+  if (!target) {
+    return { ...baseResult(tool, rawUrl), error: "That doesn't look like a valid URL. Try something like https://example.com" };
+  }
+  let page: FetchResult;
+  try {
+    page = await fetchSafe(target);
+  } catch (e) {
+    return { ...baseResult(tool, target), error: e instanceof SeoFetchError ? e.message : "Could not fetch that URL." };
+  }
+  if (page.status >= 400 && tool !== "technical") {
+    return { ...baseResult(tool, target), error: `That URL returned HTTP ${page.status}. This checker needs a live page — fix the URL or the page first.` };
+  }
+  return runAnalyzer(tool, page, input);
 }

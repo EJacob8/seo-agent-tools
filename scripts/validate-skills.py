@@ -54,6 +54,44 @@ PRECONDITIONS_RE = re.compile(r"^Preconditions\b", re.IGNORECASE)
 EVIDENCE_RULE_RE = re.compile(r"^(Evidence|Fetching) rule\b", re.IGNORECASE)
 STEP_RE = re.compile(r"^Step\s+(\d+)\s*[—–\-]\s*(.*)$")
 OUTPUT_FORMAT_RE = re.compile(r"^Output format\b", re.IGNORECASE)
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _outside_fences(lines: list[str]) -> list[str]:
+    """Blank out fenced code blocks, preserving line numbers.
+
+    Headings inside a ``` / ~~~ example are sample output, not document
+    structure: several skills embed a report template whose ``##`` lines
+    must not satisfy (or break) the required-section checks. An unclosed
+    fence swallows the rest of the file, as in CommonMark.
+    """
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in lines:
+        match = FENCE_RE.match(line)
+        if not fence_char:
+            # A backtick fence's info string may not contain backticks;
+            # such a line is a paragraph with inline code, not a fence.
+            if match and not (
+                match.group(1).startswith("`") and "`" in match.group(2)
+            ):
+                fence_char = match.group(1)[0]
+                fence_len = len(match.group(1))
+                out.append("")
+            else:
+                out.append(line)
+        else:
+            out.append("")
+            if (
+                match
+                and match.group(1)[0] == fence_char
+                and len(match.group(1)) >= fence_len
+                and not match.group(2).strip()
+            ):
+                fence_char = ""
+                fence_len = 0
+    return out
 
 
 def _headings(lines: list[str]) -> list[tuple[int, str]]:
@@ -72,7 +110,7 @@ def check_skill(path: Path) -> list[str]:
     """
     missing: list[str] = []
     text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
+    lines = _outside_fences(text.splitlines())
 
     # 1. Title + purpose: first non-empty line is a `# Title`, followed by
     # at least one non-empty paragraph line before the first `##` heading.

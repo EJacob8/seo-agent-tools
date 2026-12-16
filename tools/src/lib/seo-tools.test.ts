@@ -11,8 +11,10 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   assertSafeUrl,
+  collectHeadings,
   collectImages,
   collectLinks,
+  extractMetaDescription,
   isPrivateIp,
   normalizeUrl,
   runSeoCheck,
@@ -189,6 +191,25 @@ describe("collectLinks", () => {
     assert.equal(links[0].anchor, "(no anchor text)");
   });
 
+  it("keeps a link when a quoted attribute value contains >", () => {
+    const doubleQuoted = collectLinks(
+      `<a title="a > b" href="/inside">Inside</a>`,
+      `${ORIGIN}/`,
+    );
+    assert.deepEqual(
+      doubleQuoted.map((l) => l.href),
+      [`${ORIGIN}/inside`],
+    );
+    const singleQuoted = collectLinks(
+      `<a title='a > b' href='/inside'>Inside</a>`,
+      `${ORIGIN}/`,
+    );
+    assert.deepEqual(
+      singleQuoted.map((l) => l.href),
+      [`${ORIGIN}/inside`],
+    );
+  });
+
   it("resolves relative hrefs against the final URL", () => {
     const html = `<a href="sibling">Sibling</a><a href="../up">Up</a>`;
     const links = collectLinks(html, `${ORIGIN}/dir/page`);
@@ -196,6 +217,15 @@ describe("collectLinks", () => {
       links.map((l) => l.href),
       [`${ORIGIN}/dir/sibling`, `${ORIGIN}/up`],
     );
+  });
+
+  it("does not read data-href/data-rel as href/rel", () => {
+    const html = `<a data-href="https://example.org/" data-rel="nofollow" href="/real">Real</a>`;
+    const links = collectLinks(html, `${ORIGIN}/`);
+    assert.equal(links.length, 1);
+    assert.equal(links[0].href, `${ORIGIN}/real`);
+    assert.equal(links[0].internal, true);
+    assert.equal(links[0].rel, "");
   });
 });
 
@@ -255,6 +285,21 @@ describe("collectImages — srcset and <picture>", () => {
     assert.equal(images[0].format, "unknown");
   });
 
+  it("does not let data-src shadow src or data-alt count as alt", () => {
+    const [image] = collectImages(
+      `<img data-src="/lazy.jpg" src="/real.jpg" data-alt="tracking">`,
+      `${ORIGIN}/`,
+    );
+    assert.equal(image.src, `${ORIGIN}/real.jpg`);
+    assert.equal(image.alt, null);
+  });
+
+  it("still falls back to data-src when there is no src", () => {
+    const [image] = collectImages(`<img data-src="/lazy.jpg" alt="Lazy">`, `${ORIGIN}/`);
+    assert.equal(image.src, `${ORIGIN}/lazy.jpg`);
+    assert.equal(image.alt, "Lazy");
+  });
+
   it("keeps plain <img src> behaviour unchanged and in order", () => {
     const html = `<img src="/a.jpg" alt="A"><picture>
       <source srcset="/b.avif"><img src="/b.jpg" alt="B"></picture>
@@ -266,9 +311,41 @@ describe("collectImages — srcset and <picture>", () => {
   });
 });
 
+describe("quoted > inside attribute values", () => {
+  it("keeps image src, format and dimensions after a quoted >", () => {
+    const [doubleQuoted] = collectImages(
+      `<img alt="2 > 1" src="/a.webp" width="10" height="10">`,
+      `${ORIGIN}/`,
+    );
+    assert.equal(doubleQuoted.src, `${ORIGIN}/a.webp`);
+    assert.equal(doubleQuoted.alt, "2 > 1");
+    assert.equal(doubleQuoted.format, "webp");
+    assert.equal(doubleQuoted.hasDims, true);
+
+    const [singleQuoted] = collectImages(
+      `<img alt='2 > 1' src='/a.webp' width='10' height='10'>`,
+      `${ORIGIN}/`,
+    );
+    assert.equal(singleQuoted.src, `${ORIGIN}/a.webp`);
+    assert.equal(singleQuoted.alt, "2 > 1");
+    assert.equal(singleQuoted.format, "webp");
+    assert.equal(singleQuoted.hasDims, true);
+  });
+
+  it("keeps meta and heading scans intact after a quoted >", () => {
+    assert.equal(
+      extractMetaDescription(`<meta content="2 > 1 reasons" name="description">`),
+      "2 > 1 reasons",
+    );
+    assert.deepEqual(collectHeadings(`<h1 title="a > b">Hello</h1>`), [
+      { level: 1, text: "Hello" },
+    ]);
+  });
+});
+
 describe("SEO_TOOL_IDS", () => {
-  it("lists all 18 analyzers", () => {
-    assert.equal(SEO_TOOL_IDS.length, 18);
+  it("lists all 19 analyzers", () => {
+    assert.equal(SEO_TOOL_IDS.length, 19);
     assert.deepEqual([...SEO_TOOL_IDS].sort(), [
       "ai-readiness",
       "backlinks",
@@ -278,6 +355,7 @@ describe("SEO_TOOL_IDS", () => {
       "hreflang",
       "images",
       "internal",
+      "keyword-traffic",
       "local",
       "metatags",
       "onpage",
@@ -308,5 +386,29 @@ describe("runSeoCheck — input validation (no fetch)", () => {
   it("returns an error for an invalid competitor URL", async () => {
     const result = await runSeoCheck("competitor", { url: `${ORIGIN}/`, url2: "not a url" });
     assert.match(result.error ?? "", /competitor URL doesn't look valid/);
+  });
+});
+
+describe("non-rendered markup in images and links", () => {
+  const base = "https://example.com/";
+
+  it("collectImages skips <img> inside <template>, comments and <noscript>", () => {
+    const html =
+      `<template><img src="/t.png"></template><!-- <img src="/c.png"> -->` +
+      `<noscript><img src="/n.png"></noscript><img src="/real.png" alt="r">`;
+    assert.deepEqual(
+      collectImages(html, base).map((i) => i.src),
+      ["https://example.com/real.png"],
+    );
+  });
+
+  it("collectLinks skips <a> inside <template> and comments", () => {
+    const html =
+      `<template><a href="/t">t</a></template><!-- <a href="/c">c</a> -->` +
+      `<svg><a href="/s"><text>s</text></a></svg><a href="/real">r</a>`;
+    assert.deepEqual(
+      collectLinks(html, base).map((l) => l.href),
+      ["https://example.com/real"],
+    );
   });
 });

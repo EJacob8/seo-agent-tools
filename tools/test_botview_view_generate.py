@@ -29,6 +29,10 @@ SITEMAP = """<?xml version="1.0" encoding="UTF-8"?>
   <url><loc>https://example.com/blog</loc></url>
 </urlset>"""
 
+PREFIXED_CDATA_SITEMAP = """<urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
+<sm:url><sm:loc>https://example.com/a?x=1&amp;y=2</sm:loc></sm:url>
+<url><loc><![CDATA[https://example.com/b]]></loc></url></urlset>"""
+
 
 def _big_sitemap(n):
     locs = "\n".join(
@@ -70,9 +74,9 @@ class ViewGenerateTest(unittest.TestCase):
         out = self.capture(botview.view, "https://example.com")
         self.assertIn("# Viewed Page", out)
         self.assertIn("Readable text for the view mode.", out)
-        # Heading text is not part of text_parts, so the char count is
-        # the readable paragraph only.
-        expected = len("Readable text for the view mode.")
+        # Heading text is part of text_parts (issue #70), so the char
+        # count covers the heading plus the readable paragraph.
+        expected = len("View Heading Readable text for the view mode.")
         self.assertIn(f"--- {expected} chars of readable text", out)
 
     def test_view_adds_scheme_for_bare_host(self):
@@ -121,6 +125,18 @@ class ViewGenerateTest(unittest.TestCase):
         self.assertIn("https://example.com/p59", out)
         self.assertNotIn("https://example.com/p60", out)
         self.assertEqual(out.count("- [https://example.com/p"), 60)
+
+    def test_generate_reads_prefixed_and_cdata_locs(self):
+        self.stub({
+            "https://example.com/sitemap.xml": (200, PREFIXED_CDATA_SITEMAP),
+            "https://example.com/": (200, HOME_PAGE),
+        })
+        out = self.capture(botview.generate, "https://example.com")
+        self.assertNotIn("cannot generate", out)
+        self.assertIn("- [https://example.com/a?x=1&y=2]"
+                      "(https://example.com/a?x=1&y=2)", out)
+        self.assertIn("- [https://example.com/b](https://example.com/b)", out)
+        self.assertNotIn("&amp;", out)
 
 
 if __name__ == "__main__":
