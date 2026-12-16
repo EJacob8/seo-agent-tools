@@ -436,6 +436,59 @@ describe("images analyzer", () => {
     assert.equal(result.items?.length, 4);
   });
 
+  describe("image file weight without Content-Length (#203)", () => {
+    const page = (src: string) =>
+      `<!doctype html><html><head><title>Weight</title></head><body><h1>Weight</h1>` +
+      `<img src="${src}" alt="Hero" width="1200" height="630" loading="lazy"></body></html>`;
+    const weigh = async (route: StubRoute) => {
+      const restore = installFetchStub(
+        goodPageRoutes({
+          [`${ORIGIN}/`]: { status: 200, body: page("/hero.webp") },
+          [`${ORIGIN}/hero.webp`]: route,
+        }),
+      );
+      try {
+        return await runSeoCheck("images", { url: `${ORIGIN}/` });
+      } finally {
+        restore();
+      }
+    };
+    const weight = (result: Awaited<ReturnType<typeof weigh>>) =>
+      result.checks.find((c) => c.label === "Image file weight");
+
+    it("fails a 600 KB image served without Content-Length, without reading it all", async () => {
+      const result = await weigh({ status: 200, body: new Uint8Array(614_400) });
+      assert.equal(checkStatus(result, "Image files reachable"), "pass");
+      assert.equal(weight(result)?.status, "fail");
+      assert.match(weight(result)?.detail ?? "", /^1 sampled image\(s\) exceed 200 KB: \d+\+ KB/);
+      assert.doesNotMatch(weight(result)?.detail ?? "", /\b1 KB/);
+      assert.ok(result.score < 100);
+    });
+
+    it("warns on a 300 KB image served without Content-Length and reports its size", async () => {
+      const result = await weigh({ status: 200, body: new Uint8Array(300_000) });
+      assert.equal(weight(result)?.status, "warn");
+      assert.match(weight(result)?.detail ?? "", /: 293 KB —/);
+    });
+
+    it("passes a small image served without Content-Length", async () => {
+      const result = await weigh({ status: 200, body: new Uint8Array(40_000) });
+      assert.equal(weight(result)?.status, "pass");
+      assert.match(weight(result)?.detail ?? "", /\(largest: 39 KB\)/);
+    });
+
+    it("still takes the size from Content-Length when it is sent", async () => {
+      const result = await weigh({ status: 200, body: "x", headers: { "content-length": "614400" } });
+      assert.equal(weight(result)?.status, "fail");
+      assert.match(weight(result)?.detail ?? "", /: 600 KB —/);
+    });
+
+    it("still reports a broken image", async () => {
+      const result = await weigh({ status: 404, body: new Uint8Array(614_400) });
+      assert.equal(checkStatus(result, "Image files reachable"), "fail");
+    });
+  });
+
   it("warns when the page has no images", async (t) => {
     const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: BAD_HTML } }));
     t.after(restore);
