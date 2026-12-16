@@ -1,6 +1,6 @@
 ---
 name: seo_agents
-description: "The user's own SEO agent suite: an SEO Audit orchestrator plus 14 specialist agents (technical, content/E-E-A-T, schema, sitemap & indexing, performance, AI search/GEO, local, backlinks, on-page, images, keyword research, competitor analysis, internal linking, content brief). Use for full-site SEO audits, single-area SEO checks, keyword research, and content planning on the user's sites (frinjo.me, usaattorneys.company, igaf.me) or client sites."
+description: "The user's own SEO agent suite: an SEO Audit orchestrator plus 14 specialist agents (technical, content/E-E-A-T, schema, sitemap & indexing, performance, AI search/GEO, local, backlinks, on-page, images, keyword research, competitor analysis, internal linking, content brief). The 5 newer engine analyzers (headings, readability, SERP preview, security headers, hreflang) are folded into the specialist playbooks below, so a full-suite audit runs all 18 engine checks. Use for full-site SEO audits, single-area SEO checks, keyword research, and content planning on the user's sites (frinjo.me, usaattorneys.company, igaf.me) or client sites."
 ---
 
 # SEO Agents — The User's Own SEO Audit Suite
@@ -11,6 +11,25 @@ different agents merge cleanly into one report. Everything runs with the
 assistant's own tools: `curl` for fetches and headers, the browser for rendered
 checks and live SERP verification, the Google Indexing API tooling in
 `~/workspace/seo-tools/google-indexing/`, and GSC data where available.
+
+The engine behind the clickable checkers (`tools/src/lib/seo-tools.ts`,
+18 analyzers) is part of the suite, not a separate tool: the 5 analyzers
+added after the original 14 specialists are folded into the playbooks
+below, so a full-suite audit runs them on the same sample pages. Run one
+with `GET /api/seo-check?tool=<id>&url=<page>` on the deployed tools site
+(or the matching checker page under `tools/src/app/`); each returns
+pass/warn/fail checks with the evidence attached — report only what that
+run actually returned.
+
+### Engine-analyzer coverage
+
+| Analyzer (`tool=<id>`) | Playbook | Section |
+|---|---|---|
+| Headings Structure Checker (`headings`) | Content Quality & E-E-A-T | §2, checks 9–10 |
+| Readability Checker (`readability`) | Content Quality & E-E-A-T | §2, checks 9–10 |
+| SERP Preview Checker (`serp-preview`) | On-Page SEO | §9, check 9 |
+| Security Headers Checker (`security-headers`) | Technical SEO | §1, check 11 |
+| Hreflang Checker (`hreflang`) | Sitemap & Indexing | §4, check 9 |
 
 ## The Orchestrator — SEO Audit Agent
 
@@ -103,6 +122,16 @@ Checks:
    parameters in internal links, no duplicate routes for the same content.
 10. Confirm HTTPS everywhere: no mixed-content references (http:// assets) in
     the HTML of key pages.
+11. Run the engine's Security Headers Checker (`tool=security-headers`) on
+    the homepage and 2–3 key pages. It checks presence only, not grading:
+    HTTPS, Strict-Transport-Security, Content-Security-Policy, X-Content-
+    Type-Options `nosniff`, clickjacking protection (X-Frame-Options
+    `deny`/`sameorigin` or CSP `frame-ancestors`), Referrer-Policy and
+    Permissions-Policy. Record how many of the 6 headers are present per
+    page; a missing HSTS on an HTTPS page is High, a missing CSP is Medium
+    (it is not a ranking factor, but the first thing a security review
+    flags). Do not claim a CSP is "strong" or "weak" — grading the policy
+    itself is not covered by this check.
 
 ## 2. Content Quality & E-E-A-T Agent
 
@@ -127,6 +156,22 @@ Checks:
    the not-legal-advice disclaimer).
 8. Check that facts likely to be quoted (prices, dates, eligibility rules)
    match the primary source when one exists.
+9. Run the engine's Headings Structure Checker (`tool=headings`) and
+   Readability Checker (`tool=readability`) on the same sample pages.
+   Headings: exactly one H1 (none is a fail, more than one a warn), no
+   skipped levels (H2 straight to H4), no empty headings (fail), and no
+   heading over 100 characters — long headings are paragraphs wearing a
+   heading tag. Readability: Flesch reading ease 60+ is a pass, 40–59 a
+   warn, below 40 a fail; Flesch–Kincaid grade 9 or below a pass, 10–12 a
+   warn, above 12 a fail; average sentence length 20 words or fewer a
+   pass, 21–25 a warn, above 25 a fail; under 100 words of visible text
+   is a fail (too thin to judge). Quote the measured numbers in the
+   finding — never a vibe ("reads fine").
+10. Readability scores are English-calibrated: the engine counts syllables
+    with English vowel groups, so on a non-English page treat the Flesch
+    and grade numbers as unreliable and judge the page on sentence length
+    and structure instead — do not report a failing English score as a
+    finding on a page that was never meant to be read in English.
 
 ## 3. Schema Markup Agent
 
@@ -172,6 +217,20 @@ Checks:
    "Crawled — currently not indexed" patterns worth investigating.
 8. Confirm robots.txt references the sitemap and the sitemap URL itself is
    not blocked.
+9. Run the engine's Hreflang Checker (`tool=hreflang`) on every language
+   version of a representative page. It reads `<link rel="alternate"
+   hreflang="…">` tags and the HTTP `Link` header, and checks: annotations
+   present at all (absence is a warn, not a fail — a single-language site
+   legitimately has none), an `x-default` fallback declared, every code a
+   valid ISO 639-1 language with an optional ISO 3166-1 region (anything
+   else is a fail — Google ignores annotations it cannot parse), no
+   duplicate language/region, the page's own URL listed among the
+   alternates (self-referencing sets only — missing it is a fail), and
+   every alternate URL absolute. Verify the set is reciprocal: fetch one
+   alternate and confirm it links back. Known engine limit: script and
+   numeric-region codes such as `zh-Hans` or `es-419` are currently
+   flagged as invalid — treat those flags as an engine limit, not a site
+   error, and say so in the finding.
 
 ## 5. Performance Agent (Core Web Vitals)
 
@@ -285,6 +344,16 @@ Checks:
    internal links handed to the Internal Linking Agent.
 8. Check for keyword cannibalization: two+ pages targeting the same query —
    recommend merge, differentiate, or canonicalize.
+9. Run the engine's SERP Preview Checker (`tool=serp-preview`) on the
+   same sample pages. It measures the snippet as Google renders it: title
+   ≈600px is the truncation line (≤580px a pass, 581–640px a warn, above
+   that or missing entirely a fail — Google invents a title from page
+   text), description 120–160 characters with the benefit stated early
+   (missing is a fail, under 70 characters a fail, otherwise a warn unless
+   it is both ≥120 characters and ≤~920px), and URL path depth of 3
+   segments or fewer. Quote the measured pixel widths in the finding; a
+   title that is "about 55 characters" is not evidence — the pixel width
+   is, because wide and narrow characters do not truncate alike.
 
 ## 10. Image SEO Agent
 
