@@ -406,7 +406,11 @@ function visibleText(html: string): string {
 }
 
 function attr(tag: string, name: string): string | null {
-  const m = tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
+  // Exact attribute names only: require whitespace before the name so
+  // data-src/data-alt/data-href are not read as src/alt/href (a hyphen is
+  // a non-word character, so \b would match inside data-* names). Asking
+  // for "data-src" itself still works — the full name follows whitespace.
+  const m = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
   return m ? (m[1] ?? m[2] ?? m[3] ?? "") : null;
 }
 
@@ -2389,20 +2393,14 @@ export function detectNonEnglishText(text: string, lang?: string | null): boolea
 
 export function extractPageLanguage(html: string): string | null {
   const htmlTag = html.match(/<html\b[^>]*>/i)?.[0];
-  const exactAttr = (tag: string, name: string): string | null => {
-    const m = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
-    return m ? m[1] ?? m[2] ?? m[3] ?? null : null;
-  };
-  const lang = htmlTag ? exactAttr(htmlTag, "lang") ?? exactAttr(htmlTag, "xml:lang") : null;
+  const lang = htmlTag ? attr(htmlTag, "lang") ?? attr(htmlTag, "xml:lang") : null;
   if (lang) return lang;
   const metaRe = /<meta\b[^>]*>/gi;
   let m: RegExpExecArray | null;
   while ((m = metaRe.exec(html))) {
-    // Exact attribute names only: attr()'s word-boundary match would read
-    // data-content as content (and data-name as name).
-    const name = (exactAttr(m[0], "name") ?? exactAttr(m[0], "http-equiv") ?? "").toLowerCase();
+    const name = (attr(m[0], "name") ?? attr(m[0], "http-equiv") ?? "").toLowerCase();
     if (name === "language" || name === "content-language") {
-      return exactAttr(m[0], "content");
+      return attr(m[0], "content");
     }
   }
   return null;
