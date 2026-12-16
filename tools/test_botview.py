@@ -240,10 +240,47 @@ class ParseRobotsTest(unittest.TestCase):
         self.assertEqual(verdicts["ClaudeBot"], "allowed (not blocked)")
 
     def test_path_disallow_is_not_a_block(self):
-        # Only "Disallow: /" counts as blocking an AI crawler.
-        verdicts = botview.parse_robots("User-agent: *\nDisallow: /admin/\n")
-        self.assertTrue(all(v == "allowed (not blocked)"
-                            for v in verdicts.values()))
+        # Only a rule that blocks the site root counts as blocking an AI
+        # crawler; path-only rules, wildcards included, do not.
+        for rule in ("/admin/", "/private/*", "/*.pdf$"):
+            with self.subTest(rule=rule):
+                verdicts = botview.parse_robots(
+                    "User-agent: *\nDisallow: %s\n" % rule)
+                self.assertTrue(all(v == "allowed (not blocked)"
+                                    for v in verdicts.values()))
+
+    def test_root_patterns_block(self):
+        # "/*", "/$" and "*" block the root as "/" does (RFC 9309
+        # section 2.2.3), as robotsBlocks in seo-tools.ts reads them (#204).
+        for rule in ("/*", "/$", "*"):
+            with self.subTest(rule=rule):
+                wildcard = botview.parse_robots(
+                    "User-agent: *\nDisallow: %s\n" % rule)
+                self.assertTrue(all(v == "blocked" for v in wildcard.values()))
+                own = botview.parse_robots(
+                    "User-agent: GPTBot\nDisallow: %s\n" % rule)
+                self.assertEqual(own["GPTBot"], "blocked")
+                self.assertEqual(own["ClaudeBot"], "allowed (not blocked)")
+
+    def test_equally_specific_allow_wins_the_tie(self):
+        # The longest matching pattern wins and Allow wins a tie: "/$" and
+        # "/" are as specific as "/*" and "/", and a longer Disallow wins.
+        for robots, verdict in (
+            ("Disallow: /*\nAllow: /$\n", "allowed (not blocked)"),
+            ("Disallow: /\nAllow: /\n", "allowed (not blocked)"),
+            ("Disallow: /$\nAllow: /*\n", "allowed (not blocked)"),
+            ("Disallow: /*\nAllow: /\n", "blocked"),
+        ):
+            with self.subTest(robots=robots):
+                verdicts = botview.parse_robots("User-agent: *\n" + robots)
+                self.assertEqual(verdicts["GPTBot"], verdict)
+
+    def test_bom_does_not_drop_the_first_group(self):
+        verdicts = botview.parse_robots("﻿User-agent: *\nDisallow: /\n")
+        self.assertTrue(all(v == "blocked" for v in verdicts.values()))
+        verdicts = botview.parse_robots(
+            "﻿User-agent: GPTBot\nDisallow: /*\n")
+        self.assertEqual(verdicts["GPTBot"], "blocked")
 
     def test_comments_and_case_insensitive_keys(self):
         robots = ("# comment\nUSER-AGENT: gptbot\nDISALLOW: /\n")
