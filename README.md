@@ -126,14 +126,17 @@ python3 tools/botview.py overview https://example.com
 ## Development
 
 The tools live in `tools/` and are developed standalone — install, typecheck
-and test from that directory:
+and test from the repo root:
 
 ```bash
-cd tools
-npm install
+npm install         # installs the tools/ dependencies (the root package.json
+                    # delegates into tools/, where the Next.js package lives)
 npm run typecheck   # tsc --noEmit
 npm test            # compiles src/lib + tests, runs them with node:test
 ```
+
+Prefer working inside `tools/` directly? `cd tools` and the same three
+commands work there.
 
 `tools/package.json` pins Next.js + React (the versions the code's App Router
 usage needs) and `tools/tsconfig.json` wires up the `@/*` path alias the

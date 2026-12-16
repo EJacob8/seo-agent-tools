@@ -11,16 +11,20 @@ Thanks for helping make this kit better. The bar here is simple: **everything in
 ## Development setup
 
 - **Prerequisites:** Node 20 and Python 3. (The checker tools are TypeScript/Next.js; BotView is Python.)
-- **Install:** dependencies live under `tools/` — there is no `package.json` at the repo root:
+- **Install:** from the repo root:
   ```console
-  cd tools
-  npm ci
+  npm install
   ```
-- **Verify before pushing** — from `tools/`, run the typecheck and the test suite:
+  The root `package.json` has no dependencies of its own — its `postinstall`
+  installs the checker tools' dependencies under `tools/`, where the Next.js
+  package lives.
+- **Verify before pushing** — from the repo root, run the typecheck and the test suite:
   ```console
   npm run typecheck
   npm test
   ```
+  The root scripts delegate into `tools/`; `cd tools` and running the same
+  commands there works too.
   For Python changes, also run the BotView unit tests (no network) and the smoke test from the repo root:
   ```console
   python3 -m unittest discover -s tools -p "test_botview*.py" -v
