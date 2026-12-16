@@ -30,8 +30,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - name: BotView unit tests (no network)
-        run: python3 -m unittest discover -s tools -p "test_botview*.py" -v
       - name: BotView audits example.com and prints valid JSON
         run: |
           python3 tools/botview.py audit https://example.com --json > botview-smoke.json

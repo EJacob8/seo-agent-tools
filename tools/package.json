@@ -4,7 +4,7 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
-  "description": "Source of the 17 SEO checker tools in the engine (frinjo.me/seo) — Next.js App Router pages, API route and analyzer library",
+  "description": "Source of the 18 SEO checker tools in the engine (frinjo.me/seo) — Next.js App Router pages, API route and analyzer library",
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
