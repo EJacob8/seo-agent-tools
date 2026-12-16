@@ -139,6 +139,48 @@ class CheckSkillTests(unittest.TestCase):
         )
         self.assertIn("evidence-rule", self.check("example", content))
 
+    def test_headings_inside_fenced_code_block_do_not_count(self):
+        # Required sections that only appear in an embedded example are
+        # sample output, not document structure.
+        content = (
+            "# Example Skill\n\n"
+            "One paragraph saying what this skill is for.\n\n"
+            "```markdown\n"
+            "## Preconditions\n\n"
+            "## Evidence rule\n\n"
+            "## Step 1 — Only in an example\n\n"
+            "## Output format\n"
+            "```\n"
+        )
+        self.assertEqual(
+            self.check("example", content),
+            ["preconditions", "evidence-rule", "steps", "output-format"],
+        )
+
+    def test_fenced_template_does_not_break_real_sections(self):
+        # The output-format templates skills embed contain their own
+        # "##" lines (even fake steps); they must not disturb the real
+        # step numbering of an otherwise complete skill.
+        content = COMPLETE + (
+            "\n```markdown\n"
+            "## Step 99 — Template only\n"
+            "## Preconditions\n"
+            "```\n"
+        )
+        self.assertEqual(self.check("example", content), [])
+
+    def test_tilde_and_unclosed_fences(self):
+        # ~~~ fences hide headings the same way, and an unclosed fence
+        # swallows the rest of the file (CommonMark).
+        tilde = COMPLETE.replace(
+            "## Preconditions", "~~~\n## Preconditions\n~~~"
+        )
+        self.assertIn("preconditions", self.check("tilde", tilde))
+        unclosed = COMPLETE.replace(
+            "## Output format", "```markdown\n## Output format"
+        )
+        self.assertIn("output-format", self.check("unclosed", unclosed))
+
 
 class ValidateTests(unittest.TestCase):
     def setUp(self):

@@ -5,7 +5,11 @@ The network fetcher (botview.fetch) is stubbed — no real HTTP is made.
 Run:  python3 -m unittest test_botview_overview -v
 """
 
+import gzip
+import subprocess
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import botview
 
@@ -56,6 +60,39 @@ class OverviewTest(unittest.TestCase):
             "https://example.com/sitemap-pages.xml",
             "https://example.com/sitemap-posts.xml",
         ])
+
+    def test_parse_sitemap_cdata_loc(self):
+        urls, children = botview.parse_sitemap(
+            "<urlset><url><loc><![CDATA[https://example.com/a?x=1&y=2]]>"
+            "</loc></url></urlset>")
+        self.assertEqual(urls, ["https://example.com/a?x=1&y=2"])
+        self.assertEqual(children, [])
+
+    def test_parse_sitemap_namespace_prefixed_index(self):
+        urls, children = botview.parse_sitemap(
+            '<sm:sitemapindex xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            "<sm:sitemap><sm:loc>https://example.com/s1.xml</sm:loc>"
+            "</sm:sitemap></sm:sitemapindex>")
+        self.assertEqual(urls, [])
+        self.assertEqual(children, ["https://example.com/s1.xml"])
+
+    def test_parse_sitemap_namespace_prefixed_urlset(self):
+        urls, children = botview.parse_sitemap(
+            "<sm:urlset><sm:url><sm:loc>https://example.com/a</sm:loc>"
+            "</sm:url></sm:urlset>")
+        self.assertEqual(urls, ["https://example.com/a"])
+        self.assertEqual(children, [])
+
+    def test_parse_sitemap_unescapes_ampersand(self):
+        urls, children = botview.parse_sitemap(
+            "<urlset><url><loc>https://example.com/a?x=1&amp;y=2</loc>"
+            "</url></urlset>")
+        self.assertEqual(urls, ["https://example.com/a?x=1&y=2"])
+        self.assertEqual(children, [])
+
+    def test_parse_sitemap_empty_and_garbage(self):
+        self.assertEqual(botview.parse_sitemap(""), ([], []))
+        self.assertEqual(botview.parse_sitemap("not xml at all"), ([], []))
 
     def test_discover_sitemaps_from_robots(self):
         robots = ("User-agent: *\nDisallow: /admin/\n"
@@ -166,6 +203,63 @@ class OverviewTest(unittest.TestCase):
                    "https://example.com/sitemap.xml": (404, "")})
         r = botview.overview("https://example.com")
         self.assertIn("error", r)
+
+
+class GzipSitemapTest(unittest.TestCase):
+    """Gzipped sitemaps go through the real fetchers: curl is stubbed by
+    URL and urllib is made to fail, so no request leaves the machine."""
+
+    def serve(self, routes):
+        def fake_run(cmd, **kwargs):
+            body = routes.get(cmd[-1])
+            if body is None:
+                return SimpleNamespace(stdout=b"\n404")
+            return SimpleNamespace(stdout=body + b"\n200")
+
+        def no_urllib(*args, **kwargs):
+            raise OSError("network disabled in tests")
+
+        for patcher in (mock.patch.object(subprocess, "run", fake_run),
+                        mock.patch.object(botview.urllib.request, "urlopen",
+                                          no_urllib)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_decode_body_plain_text_unchanged(self):
+        self.assertEqual(botview._decode_body(SITEMAP.encode()), SITEMAP)
+
+    def test_decode_body_gunzips_by_magic_bytes(self):
+        self.assertEqual(botview._decode_body(gzip.compress(SITEMAP.encode())),
+                         SITEMAP)
+
+    def test_decode_body_corrupt_gzip_is_empty(self):
+        self.assertEqual(botview._decode_body(b"\x1f\x8b\x08\x00garbage"), "")
+
+    def test_decode_body_caps_decompressed_size(self):
+        big = gzip.compress(b"a" * (botview.MAX_BODY_BYTES + 10))
+        self.assertEqual(len(botview._decode_body(big)), botview.MAX_BODY_BYTES)
+
+    def test_fetch_returns_gunzipped_sitemap(self):
+        self.serve({"https://example.com/sitemap.xml.gz":
+                    gzip.compress(SITEMAP.encode())})
+        self.assertEqual(botview.fetch("https://example.com/sitemap.xml.gz"),
+                         (200, SITEMAP))
+
+    def test_collect_reads_robots_declared_gzip_index_and_children(self):
+        gz_index = INDEX.replace(".xml<", ".xml.gz<")
+        self.serve({
+            "https://example.com/robots.txt":
+                b"User-agent: *\nSitemap: https://example.com/sitemap.xml.gz\n",
+            "https://example.com/sitemap.xml.gz": gzip.compress(gz_index.encode()),
+            "https://example.com/sitemap-pages.xml.gz":
+                gzip.compress(SITEMAP.encode()),
+            "https://example.com/sitemap-posts.xml.gz":
+                gzip.compress(SITEMAP.encode()),
+        })
+        urls = botview.collect_sitemap_urls("https://example.com")
+        self.assertEqual(urls, ["https://example.com/good",
+                                "https://example.com/bare",
+                                "https://example.com/gone"])
 
 
 if __name__ == "__main__":
