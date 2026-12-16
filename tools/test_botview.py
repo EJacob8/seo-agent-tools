@@ -381,6 +381,23 @@ class ParseRobotsTest(unittest.TestCase):
         self.assertEqual(verdicts["ClaudeBot"], "blocked")
         self.assertEqual(verdicts["PerplexityBot"], "allowed (not blocked)")
 
+    def test_group_rules_do_not_leak_across_groups(self):
+        # Issue #71: GPTBot's group only disallows /private; the later
+        # wildcard group blocks everything. Per RFC 9309 GPTBot uses its
+        # own group only, so it is not blocked.
+        robots = ("User-agent: GPTBot\nDisallow: /private\n\n"
+                  "User-agent: *\nDisallow: /\n")
+        verdicts = botview.parse_robots(robots)
+        self.assertEqual(verdicts["GPTBot"], "allowed (not blocked)")
+        self.assertEqual(verdicts["ClaudeBot"], "blocked")
+
+    def test_allow_line_ends_group(self):
+        robots = ("User-agent: GPTBot\nAllow: /\n\n"
+                  "User-agent: *\nDisallow: /\n")
+        verdicts = botview.parse_robots(robots)
+        self.assertEqual(verdicts["GPTBot"], "allowed (not blocked)")
+        self.assertEqual(verdicts["ClaudeBot"], "blocked")
+
 
 class AuditTest(unittest.TestCase):
     def setUp(self):
