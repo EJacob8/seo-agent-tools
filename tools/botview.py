@@ -14,6 +14,7 @@ Usage:
     python3 botview.py overview https://example.com --json
 """
 
+import codecs
 import html
 import json
 import re
@@ -38,8 +39,81 @@ AI_BOTS = ["OAI-SearchBot", "ChatGPT-User", "Claude-SearchBot",
 MAX_BODY_BYTES = 2_000_000
 
 
-def _decode_body(raw):
-    """Decode a fetched body as UTF-8 text.
+def _charset_from_content_type(content_type):
+    """The charset parameter of a Content-Type value, or None."""
+    if not content_type:
+        return None
+    m = re.search(r";\s*charset\s*=\s*(\"[^\"]*\"|'[^']*'|[^;\s]+)",
+                  content_type, re.I)
+    if not m:
+        return None
+    return m.group(1).strip("\"'").strip() or None
+
+
+def _sniff_declared_charset(raw):
+    """Charset declared in the markup, prescanned from the first 1024
+    bytes as browsers do: an XML declaration's encoding, or the first
+    <meta charset> / <meta http-equiv="Content-Type"> that declares one
+    (commented-out metas do not count). The prescan decodes as cp1252,
+    which maps bytes 1:1 enough that the ASCII syntax of the declaration
+    reads correctly whatever the real charset is."""
+    head = raw[:1024].decode("cp1252", "replace")
+    m = re.match(r"\s*<\?xml\b[^>]*\bencoding\s*=\s*[\"']([^\"']+)[\"']",
+                 head, re.I)
+    if m:
+        return m.group(1).strip() or None
+    head = re.sub(r"<!--[\s\S]*?-->", " ", head)
+    for tag in re.findall(r"<meta\b(?:[^>\"']+|\"[^\"]*\"|'[^']*')*>",
+                          head, re.I):
+        attrs = {}
+        for name, dq, sq, bare in re.findall(
+                r"([^\s\"'=<>\/]+)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>]+)))?",
+                tag[5:-1]):
+            attrs.setdefault(name.lower(), dq or sq or bare or "")
+        if attrs.get("charset", "").strip():
+            return attrs["charset"].strip()
+        if attrs.get("http-equiv", "").strip().lower() == "content-type":
+            declared = _charset_from_content_type(attrs.get("content", ""))
+            if declared:
+                return declared
+    return None
+
+
+# Encoding labels as browsers (WHATWG) read them, mapped to Python codecs:
+# iso-8859-1 / ascii labels mean windows-1252, shift_jis means cp932, and
+# a bare utf-16 label means little-endian.
+_LABEL_CODECS = {
+    "iso-8859-1": "cp1252", "iso8859-1": "cp1252", "iso88591": "cp1252",
+    "latin1": "cp1252", "l1": "cp1252", "ascii": "cp1252",
+    "us-ascii": "cp1252", "ansi_x3.4-1968": "cp1252",
+    "windows-1252": "cp1252", "cp819": "cp1252",
+    "shift_jis": "cp932", "shift-jis": "cp932", "sjis": "cp932",
+    "windows-31j": "cp932", "ms932": "cp932", "csshiftjis": "cp932",
+    "utf-16": "utf-16-le", "unicode": "utf-16-le",
+    "utf8": "utf-8", "unicode-1-1-utf-8": "utf-8",
+}
+
+
+def _decode_with_label(raw, label):
+    """Decode raw with an encoding label, or None if the label is unknown."""
+    codec = _LABEL_CODECS.get(label.strip().lower(), label.strip())
+    try:
+        # A label can name a non-text codec ("base64", "zip") or one that
+        # rejects the "replace" error handler; both are unknown labels
+        # here, not fatal errors.
+        return raw.decode(codec, "replace")
+    except (LookupError, ValueError, UnicodeError):
+        return None
+
+
+def _decode_body(raw, content_type=None):
+    """Decode a fetched body with its declared charset, not always UTF-8
+    (#216): a byte-order mark wins first, then the Content-Type charset,
+    then a charset sniffed from the markup, then UTF-8. An unknown label
+    is skipped, so a bogus header charset still lets a valid
+    <meta charset> apply. A <meta> declaring utf-16 is read as utf-8, as
+    in browsers: the declaration itself was ASCII-compatible, so the
+    bytes cannot be utf-16.
 
     A body that is a gzip file (a sitemap.xml.gz served as is, detected by
     its magic bytes 1f 8b rather than the URL) is decompressed first, up to
@@ -53,6 +127,21 @@ def _decode_body(raw):
                 raw, MAX_BODY_BYTES)
         except zlib.error:
             return ""
+    for bom, codec in ((codecs.BOM_UTF8, "utf-8"),
+                       (codecs.BOM_UTF32_LE, "utf-32"),
+                       (codecs.BOM_UTF32_BE, "utf-32"),
+                       (codecs.BOM_UTF16_LE, "utf-16"),
+                       (codecs.BOM_UTF16_BE, "utf-16")):
+        if raw.startswith(bom):
+            return raw.decode(codec, "replace")
+    from_markup = _sniff_declared_charset(raw)
+    if from_markup and from_markup.lower().startswith("utf-16"):
+        from_markup = "utf-8"
+    for label in (_charset_from_content_type(content_type), from_markup):
+        if label:
+            decoded = _decode_with_label(raw, label)
+            if decoded is not None:
+                return decoded
     return raw.decode("utf-8", "replace")
 
 
@@ -67,11 +156,18 @@ def _fetch_curl(url, timeout):
     try:
         out = subprocess.run(
             ["curl", "-s", "-L", "--http2", "--max-time", str(timeout),
-             "-A", UA, "-w", "\n%{http_code}", url],
+             "-A", UA, "-w", "\n%{http_code}\n%{content_type}", url],
             capture_output=True, timeout=timeout + 5)
-        raw, _, code = out.stdout.rpartition(b"\n")
+        # Write-out trailer: "\n<http_code>\n<content_type>" after the body.
+        head, _, content_type = out.stdout.rpartition(b"\n")
+        raw, _, code = head.rpartition(b"\n")
         code = code.decode("ascii", "replace")
-        return int(code) if code.isdigit() else None, _decode_body(raw)
+        if not code.isdigit():
+            # No content_type in the trailer: the last line is the code.
+            raw, code, content_type = head, content_type.decode(
+                "ascii", "replace"), b""
+        return (int(code) if code.isdigit() else None,
+                _decode_body(raw, content_type.decode("ascii", "replace")))
     except Exception as e:  # noqa: BLE001
         return None, str(e)
 
@@ -86,7 +182,7 @@ def fetch(url, timeout=30):
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
             raw = r.read(MAX_BODY_BYTES)
-            return r.status, _decode_body(raw)
+            return r.status, _decode_body(raw, r.headers.get("Content-Type"))
     except urllib.error.HTTPError as e:
         return e.code, ""
     except Exception:  # noqa: BLE001

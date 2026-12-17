@@ -235,6 +235,68 @@ class GzipSitemapTest(unittest.TestCase):
     def test_decode_body_corrupt_gzip_is_empty(self):
         self.assertEqual(botview._decode_body(b"\x1f\x8b\x08\x00garbage"), "")
 
+    def test_decode_body_uses_content_type_charset(self):
+        # "Café — déjà vu" in cp1252 bytes (#216).
+        raw = "Café — déjà vu".encode("cp1252")
+        self.assertEqual(
+            botview._decode_body(raw, "text/html; charset=windows-1252"),
+            "Café — déjà vu")
+        # iso-8859-1 means windows-1252 in browsers: 0x93/0x94 are quotes.
+        self.assertEqual(
+            botview._decode_body(b"\x93quoted\x94",
+                                 "text/html; charset=iso-8859-1"),
+            "\u201cquoted\u201d")
+        self.assertEqual(
+            botview._decode_body("こんにちは".encode("shift_jis"),
+                                 "text/html; charset=Shift_JIS"),
+            "こんにちは")
+
+    def test_decode_body_sniffs_meta_charset(self):
+        raw = (b'<meta charset="windows-1252">'
+               + "Café — déjà vu".encode("cp1252"))
+        self.assertTrue(botview._decode_body(raw, "text/html")
+                        .endswith("Café — déjà vu"))
+        raw = (b'<meta http-equiv="Content-Type" '
+               b'content="text/html; charset=windows-1252">'
+               + "Café".encode("cp1252"))
+        self.assertTrue(botview._decode_body(raw).endswith("Café"))
+        # A commented-out meta does not count; a later real one does.
+        raw = (b'<!-- <meta charset="utf-8"> -->'
+               b'<meta charset="windows-1252">'
+               + "Café".encode("cp1252"))
+        self.assertTrue(botview._decode_body(raw).endswith("Café"))
+
+    def test_decode_body_header_wins_and_unknown_labels_fall_back(self):
+        raw = b'<meta charset="utf-8">' + "Café".encode("cp1252")
+        self.assertTrue(
+            botview._decode_body(raw, "text/html; charset=windows-1252")
+            .endswith("Café"))
+        raw = b'<meta charset="windows-1252">' + "Café".encode("cp1252")
+        self.assertTrue(
+            botview._decode_body(raw, "text/html; charset=bogus-charset")
+            .endswith("Café"))
+        self.assertEqual(
+            botview._decode_body(b"plain", "text/html; charset=base64"),
+            "plain")
+
+    def test_decode_body_honours_bom(self):
+        self.assertEqual(
+            botview._decode_body("Hi".encode("utf-16"),
+                                 "text/html; charset=utf-8"),
+            "Hi")
+
+    def test_fetch_decodes_with_curl_content_type(self):
+        body = "<title>Café — déjà vu</title>".encode("cp1252")
+
+        def fake_run(cmd, **kwargs):
+            return SimpleNamespace(
+                stdout=body + b"\n200\ntext/html; charset=windows-1252")
+
+        with mock.patch.object(subprocess, "run", fake_run):
+            status, text = botview.fetch("https://example.com/")
+        self.assertEqual(status, 200)
+        self.assertEqual(text, "<title>Café — déjà vu</title>")
+
     def test_decode_body_caps_decompressed_size(self):
         big = gzip.compress(b"a" * (botview.MAX_BODY_BYTES + 10))
         self.assertEqual(len(botview._decode_body(big)), botview.MAX_BODY_BYTES)

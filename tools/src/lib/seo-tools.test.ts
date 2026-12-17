@@ -11,6 +11,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   assertSafeUrl,
+  decodeBodyBytes,
+  fetchSafe,
   collectHeadings,
   collectImages,
   collectLinks,
@@ -21,7 +23,7 @@ import {
   runSeoCheck,
   SEO_TOOL_IDS,
 } from "./seo-tools";
-import { LINKS_HTML, makeFetchResult, ORIGIN } from "./fixtures";
+import { installFetchStub, LINKS_HTML, makeFetchResult, ORIGIN } from "./fixtures";
 
 describe("normalizeUrl", () => {
   it("adds https:// when the scheme is missing", () => {
@@ -466,5 +468,96 @@ describe("non-rendered markup in images and links", () => {
       collectLinks(html, base).map((l) => l.href),
       ["https://example.com/real"],
     );
+  });
+});
+
+describe("decodeBodyBytes — declared charsets (#216)", () => {
+  // "Café — déjà vu" in windows-1252 bytes (é = e9, — = 97, à = e0).
+  const cafe1252 = Uint8Array.from([
+    0x43, 0x61, 0x66, 0xe9, 0x20, 0x97, 0x20, 0x64, 0xe9, 0x6a, 0xe0, 0x20, 0x76, 0x75,
+  ]);
+  const ascii = (text: string) => Uint8Array.from([...text].map((c) => c.charCodeAt(0)));
+  const concat = (...parts: Uint8Array[]) =>
+    Uint8Array.from(parts.flatMap((part) => [...part]));
+
+  it("decodes with the Content-Type charset instead of assuming UTF-8", () => {
+    assert.equal(
+      decodeBodyBytes(cafe1252, "text/html; charset=windows-1252"),
+      "Café — déjà vu",
+    );
+    assert.equal(
+      decodeBodyBytes(cafe1252, 'text/html; charset="windows-1252"'),
+      "Café — déjà vu",
+    );
+    // iso-8859-1 is windows-1252 in browsers: 93/94 are smart quotes.
+    assert.equal(
+      decodeBodyBytes(Uint8Array.from([0x93, ...ascii("quoted"), 0x94]), "text/html; charset=iso-8859-1"),
+      "“quoted”",
+    );
+  });
+
+  it("decodes Shift_JIS declared in the header", () => {
+    // こんにちは in Shift_JIS.
+    const bytes = Uint8Array.from([0x82, 0xb1, 0x82, 0xf1, 0x82, 0xc9, 0x82, 0xbf, 0x82, 0xcd]);
+    assert.equal(decodeBodyBytes(bytes, "text/html; charset=Shift_JIS"), "こんにちは");
+  });
+
+  it("falls back to <meta charset> and http-equiv when the header has none", () => {
+    assert.equal(
+      decodeBodyBytes(concat(ascii('<meta charset="windows-1252">'), cafe1252), "text/html"),
+      '<meta charset="windows-1252">Café — déjà vu',
+    );
+    assert.equal(
+      decodeBodyBytes(
+        concat(ascii('<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">'), cafe1252),
+        null,
+      ),
+      '<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">Café — déjà vu',
+    );
+  });
+
+  it("lets the header win over <meta>, and skips unknown labels", () => {
+    const html = concat(ascii('<meta charset="utf-8">'), cafe1252);
+    assert.match(decodeBodyBytes(html, "text/html; charset=windows-1252"), /Café — déjà vu$/);
+    // A bogus header charset does not block a valid <meta charset>.
+    const meta1252 = concat(ascii('<meta charset="windows-1252">'), cafe1252);
+    assert.match(decodeBodyBytes(meta1252, "text/html; charset=bogus-charset"), /Café — déjà vu$/);
+    assert.equal(decodeBodyBytes(ascii("plain"), "text/html; charset=bogus-charset"), "plain");
+  });
+
+  it("ignores a commented-out <meta charset> and reads a later real one", () => {
+    const html = concat(
+      ascii('<!-- <meta charset="utf-8"> --><meta charset="windows-1252">'),
+      cafe1252,
+    );
+    assert.match(decodeBodyBytes(html, "text/html"), /Café — déjà vu$/);
+  });
+
+  it("honours a byte-order mark over the declared charset", () => {
+    // "Hi" in UTF-16LE with BOM, mislabelled as UTF-8.
+    const bytes = Uint8Array.from([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00]);
+    assert.equal(decodeBodyBytes(bytes, "text/html; charset=utf-8"), "Hi");
+  });
+
+  it("reads an XML declaration encoding (sitemaps)", () => {
+    const xml = concat(ascii('<?xml version="1.0" encoding="windows-1252"?><loc>'), cafe1252);
+    assert.match(decodeBodyBytes(xml, "application/xml"), /Café — déjà vu$/);
+  });
+
+  it("fetchSafe returns the page decoded with its declared charset", async (t) => {
+    const body = concat(ascii("<html><head><title>"), cafe1252, ascii("</title></head></html>"));
+    t.after(installFetchStub({
+      [`${ORIGIN}/`]: { status: 200, body, headers: { "content-type": "text/html; charset=windows-1252" } },
+      [`${ORIGIN}/meta`]: {
+        status: 200,
+        body: concat(ascii('<meta charset="windows-1252"><title>'), cafe1252, ascii("</title>")),
+        headers: { "content-type": "text/html" },
+      },
+    }));
+    const fromHeader = await fetchSafe(`${ORIGIN}/`);
+    assert.match(fromHeader.body, /<title>Café — déjà vu<\/title>/);
+    assert.doesNotMatch(fromHeader.body, /�/);
+    const fromMeta = await fetchSafe(`${ORIGIN}/meta`);
+    assert.match(fromMeta.body, /<title>Café — déjà vu<\/title>/);
   });
 });

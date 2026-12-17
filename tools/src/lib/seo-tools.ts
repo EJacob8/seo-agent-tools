@@ -272,22 +272,97 @@ function isGzip(bytes: Uint8Array): boolean {
 }
 
 /**
- * Decompress a gzip file to text, stopping at `maxChars`. A truncated stream
- * (the compressed body was capped) yields what it has; a corrupt one throws.
+ * Decompress a gzip file to bytes, stopping at `maxBytes`. A truncated
+ * stream (the compressed body was capped) yields what it has; a corrupt
+ * one throws.
  */
-async function gunzipText(data: Uint8Array, maxChars: number): Promise<string> {
+async function gunzipBytes(data: Uint8Array, maxBytes: number): Promise<Uint8Array> {
   const gunzip = createGunzip({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
   gunzip.end(data);
-  const decoder = new TextDecoder();
-  let text = "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
   for await (const chunk of gunzip) {
-    text += decoder.decode(chunk as Uint8Array, { stream: true });
-    if (text.length > maxChars) {
+    const bytes = chunk as Uint8Array;
+    chunks.push(bytes);
+    total += bytes.length;
+    if (total > maxBytes) {
       gunzip.destroy();
-      return text.slice(0, maxChars);
+      break;
     }
   }
-  return text + decoder.decode();
+  return Buffer.concat(chunks).subarray(0, maxBytes);
+}
+
+/** The `charset` parameter of a Content-Type header value, if it declares one. */
+function charsetFromContentType(contentType: string | null | undefined): string | null {
+  const m = (contentType ?? "").match(/;\s*charset\s*=\s*("[^"]*"|'[^']*'|[^;\s]+)/i);
+  if (!m) return null;
+  const label = m[1].replace(/^["']|["']$/g, "").trim();
+  return label || null;
+}
+
+/**
+ * Charset declared in the markup itself, sniffed from the first 1024
+ * bytes the way browsers prescan: a `<meta charset>` or
+ * `<meta http-equiv="Content-Type">` (first one that declares a charset
+ * wins; commented-out or non-rendered metas do not count), or an XML
+ * declaration's `encoding` for sitemaps. The prescan decodes as
+ * windows-1252, which maps bytes 1:1 enough that the ASCII syntax of the
+ * declaration itself reads correctly whatever the real charset is.
+ */
+function sniffDeclaredCharset(bytes: Uint8Array): string | null {
+  const head = new TextDecoder("windows-1252").decode(bytes.subarray(0, 1024));
+  const xml = head.match(/^\s*<\?xml\b[^>]*\bencoding\s*=\s*["']([^"']+)["']/i);
+  if (xml) return xml[1].trim() || null;
+  for (const tag of allTags(stripNonRenderedBlocks(head), "meta")) {
+    const attrs = tagAttributes(tag);
+    const charset = (attrs.get("charset") ?? "").trim();
+    if (charset) return charset;
+    if ((attrs.get("http-equiv") ?? "").trim().toLowerCase() === "content-type") {
+      const declared = charsetFromContentType(attrs.get("content") ?? "");
+      if (declared) return declared;
+    }
+  }
+  return null;
+}
+
+/**
+ * Decode a fetched body with its declared charset instead of assuming
+ * UTF-8 (#216): a byte-order mark wins first, then the Content-Type
+ * charset, then a charset sniffed from the markup, then UTF-8. A label
+ * TextDecoder does not know is skipped, not fatal, so a bogus header
+ * charset still lets a valid `<meta charset>` apply. Labels follow the
+ * WHATWG encoding standard via TextDecoder, so `iso-8859-1` decodes as
+ * windows-1252 (smart quotes and all), as in browsers. A `<meta>`
+ * declaring utf-16 is read as utf-8, also as in browsers: the
+ * declaration itself was ASCII-compatible, so the bytes cannot be
+ * utf-16.
+ */
+export function decodeBodyBytes(bytes: Uint8Array, contentType?: string | null): string {
+  const bomLabel =
+    bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+      ? "utf-8"
+      : bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe
+        ? "utf-16le"
+        : bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff
+          ? "utf-16be"
+          : null;
+  if (bomLabel) return new TextDecoder(bomLabel).decode(bytes);
+  const fromHeader = charsetFromContentType(contentType);
+  const fromMarkup = sniffDeclaredCharset(bytes);
+  const candidates = [
+    fromHeader,
+    fromMarkup && /^utf-16/i.test(fromMarkup) ? "utf-8" : fromMarkup,
+  ];
+  for (const label of candidates) {
+    if (!label) continue;
+    try {
+      return new TextDecoder(label).decode(bytes);
+    } catch {
+      // Unknown encoding label: try the next source, then UTF-8.
+    }
+  }
+  return new TextDecoder("utf-8").decode(bytes);
 }
 
 /**
@@ -356,43 +431,45 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY, opts: FetchSa
       return { status: res.status, headers: res.headers, body: "", bytes, finalUrl: current, ms: Date.now() - start, redirects };
     }
     let body = "";
+    // Buffer the raw bytes (capped at maxBody) and decode once at the
+    // end: the charset may be declared in the Content-Type header or in
+    // a <meta> tag inside the body itself, and neither can be honoured
+    // by streaming the bytes through a UTF-8 decoder as they arrive
+    // (#216).
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let gzipped = false;
     try {
       if (res.body) {
         const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let gzipped: Uint8Array[] | null = null;
-        let gzippedBytes = 0;
         let first = true;
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
           if (first) {
             first = false;
-            if (isGzip(value)) gzipped = [];
+            gzipped = isGzip(value);
           }
-          if (gzipped) {
-            gzipped.push(value);
-            gzippedBytes += value.length;
-            if (gzippedBytes > maxBody) {
-              await reader.cancel().catch(() => undefined);
-              break;
-            }
-            continue;
-          }
-          body += decoder.decode(value, { stream: true });
-          if (body.length > maxBody) {
-            body = body.slice(0, maxBody);
+          chunks.push(value);
+          totalBytes += value.length;
+          if (totalBytes > maxBody) {
             await reader.cancel().catch(() => undefined);
             break;
           }
         }
-        if (gzipped) body = await gunzipText(Buffer.concat(gzipped), maxBody);
-        else body += decoder.decode();
       } else {
-        body = (await res.text()).slice(0, maxBody);
+        chunks.push(new Uint8Array(await res.arrayBuffer()));
       }
     } catch {
       // keep whatever partial body arrived
+    }
+    try {
+      const raw = Buffer.concat(chunks).subarray(0, maxBody);
+      const bytes = gzipped ? await gunzipBytes(raw, maxBody) : raw;
+      body = decodeBodyBytes(bytes, res.headers.get("content-type")).slice(0, maxBody);
+    } catch {
+      // A corrupt gzip body decodes to no content, as before.
+      body = "";
     }
     return { status: res.status, headers: res.headers, body, finalUrl: current, ms: Date.now() - start, redirects };
   }
