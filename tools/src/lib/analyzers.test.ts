@@ -685,6 +685,38 @@ describe("images analyzer", () => {
     assert.equal(result.items?.length, 4);
   });
 
+  describe("SVG in the modern-format check (#239)", () => {
+    // The image files themselves 404 from the stub; only the format check matters here.
+    const modernCheck = async (imgs: string) => {
+      const restore = installFetchStub({});
+      try {
+        const result = await runAnalyzer("images", makeFetchResult(`<html><head><title>T</title></head><body><h1>Hi</h1>${imgs}</body></html>`));
+        return result.checks.find((c) => c.label === "Modern formats (WebP/AVIF)");
+      } finally {
+        restore();
+      }
+    };
+    const img = (src: string) => `<img src="${src}" alt="x" width="10" height="10" loading="lazy">`;
+
+    it("passes a page whose images are all SVG", async () => {
+      const check = await modernCheck(["a", "b", "c", "d", "e", "f"].map((n) => img(`/icons/${n}.svg`)).join(""));
+      assert.equal(check?.status, "pass");
+      assert.match(check?.detail ?? "", /^6 of 6 images use WebP or AVIF or are SVG vectors \(6\)\./);
+    });
+
+    it("still warns on the legacy rasters next to SVG and WebP", async () => {
+      const check = await modernCheck([img("/logo.svg"), img("/hero.webp"), img("/photo.jpg")].join(""));
+      assert.equal(check?.status, "warn");
+      assert.match(check?.detail ?? "", /^2 of 3 images/);
+    });
+
+    it("keeps the old wording and the fail when there is no SVG", async () => {
+      const check = await modernCheck([img("/a.png"), img("/b.gif")].join(""));
+      assert.equal(check?.status, "fail");
+      assert.match(check?.detail ?? "", /^0 of 2 images use WebP or AVIF\. Legacy/);
+    });
+  });
+
   describe("image file weight without Content-Length (#203)", () => {
     const page = (src: string) =>
       `<!doctype html><html><head><title>Weight</title></head><body><h1>Weight</h1>` +
