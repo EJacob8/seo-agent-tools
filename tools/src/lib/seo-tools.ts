@@ -1213,16 +1213,25 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
     if (type === "Product") {
       depthChecked.add(type);
       const offer = firstOf(node["offers"]);
+      const has = (v: unknown) => v !== undefined && v !== null && v !== "";
       const price = offer ? getPath(offer, "price") : undefined;
+      // An AggregateOffer (marketplaces, price comparison) gives a range as
+      // lowPrice/highPrice instead of price; Google accepts lowPrice plus
+      // priceCurrency for product rich results (#231).
+      const lowPrice = offer ? getPath(offer, "lowPrice") : undefined;
+      const highPrice = offer ? getPath(offer, "highPrice") : undefined;
       const currency = offer ? getPath(offer, "priceCurrency") : undefined;
+      const priced = (has(price) || has(lowPrice)) && Boolean(currency);
       checks.push(
         mk(
           "Product offer price",
-          price !== undefined && price !== "" && currency ? "pass" : "fail",
+          priced ? "pass" : "fail",
           offer
-            ? price !== undefined && price !== "" && currency
-              ? `Offer carries price (${String(price)}) and currency (${String(currency)}) — eligible for price rich results.`
-              : "Product has offers but the offer lacks price and/or priceCurrency — Google requires both for price rich results, so the listing shows no price."
+            ? priced
+              ? has(price)
+                ? `Offer carries price (${String(price)}) and currency (${String(currency)}) — eligible for price rich results.`
+                : `Offer carries a price range (${String(lowPrice)}${has(highPrice) ? `–${String(highPrice)}` : " and up"}) and currency (${String(currency)}) — eligible for price rich results.`
+              : "Product has offers but the offer lacks price (or lowPrice for an AggregateOffer) and/or priceCurrency — Google requires both for price rich results, so the listing shows no price."
             : "Product declares no offers object — Google cannot show a price for it.",
           2,
         ),
