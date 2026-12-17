@@ -1016,11 +1016,16 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
     fetchSafeOrNull(origin + "/robots.txt", 256 * 1024),
     fetchSafeOrNull(origin + "/sitemap.xml", 256 * 1024),
   ]);
+  const robotsState = robotsAvailability(robotsRes);
   checks.push(
     mk(
       "robots.txt reachable",
-      robotsRes && robotsRes.status === 200 ? "pass" : "fail",
-      robotsRes && robotsRes.status === 200 ? `${origin}/robots.txt returns 200.` : `${origin}/robots.txt could not be fetched (status ${robotsRes?.status ?? "error"}).`,
+      robotsState === "found" ? "pass" : robotsState === "absent" ? "warn" : "fail",
+      robotsState === "found"
+        ? `${origin}/robots.txt returns 200.`
+        : robotsState === "absent"
+          ? `${origin}/robots.txt returns ${robotsRes?.status} — no robots.txt, so everything may be crawled (RFC 9309).`
+          : `${origin}/robots.txt could not be read (${robotsRes ? `HTTP ${robotsRes.status}` : "no response"}) — crawlers treat that as disallowing the whole site.`,
     ),
   );
   checks.push(
@@ -1549,21 +1554,47 @@ async function analyzeMetaTags(url: string, page: FetchResult): Promise<SeoToolR
 
 /* ---------------- 6. robots.txt ---------------- */
 
+/**
+ * How a robots.txt fetch answered, per RFC 9309 section 2.3.1: a 2xx is a
+ * file to read, a 4xx (404, 410…) means there is none and every path may
+ * be crawled, and a 5xx or no answer is "unreachable", which crawlers
+ * treat as disallowing the whole site. Every non-200 used to score as a
+ * failure, a missing file the same as a broken server (#225).
+ */
+function robotsAvailability(res: FetchResult | null): "found" | "absent" | "unreachable" {
+  if (!res || res.status >= 500) return "unreachable";
+  if (res.status === 200) return "found";
+  return res.status >= 400 ? "absent" : "unreachable";
+}
+
 async function analyzeRobots(url: string, page: FetchResult): Promise<SeoToolResult> {
   const origin = new URL(page.finalUrl).origin;
   const checks: WCheck[] = [];
   const res = await fetchSafeOrNull(origin + "/robots.txt", 512 * 1024);
-  const exists = !!res && res.status === 200;
+  const availability = robotsAvailability(res);
+  const exists = availability === "found";
   checks.push(
     mk(
       "robots.txt exists",
-      exists ? "pass" : "fail",
-      exists ? `${origin}/robots.txt returns 200.` : `${origin}/robots.txt could not be fetched (status ${res?.status ?? "error"}) — crawlers will assume everything is allowed.`,
+      exists ? "pass" : availability === "absent" ? "warn" : "fail",
+      exists
+        ? `${origin}/robots.txt returns 200.`
+        : availability === "absent"
+          ? `${origin}/robots.txt returns ${res?.status} — there is no robots.txt, so crawlers may crawl everything (RFC 9309). That is valid; add one if you want to declare your sitemap or keep crawlers out of some paths.`
+          : `${origin}/robots.txt could not be read (${res ? `HTTP ${res.status}` : "no response"}) — crawlers treat an unreachable robots.txt as disallowing the whole site until it answers again (RFC 9309).`,
       3,
     ),
   );
   if (!exists || !res) {
-    return finish("robots", url, page, checks, "No robots.txt found. Every crawler — including AI crawlers — is allowed by default.");
+    return finish(
+      "robots",
+      url,
+      page,
+      checks,
+      availability === "absent"
+        ? "No robots.txt found. Every crawler — including AI crawlers — is allowed by default."
+        : "robots.txt could not be read. Until it answers with 200 or 404, crawlers may stop crawling the whole site.",
+    );
   }
   const parsed = parseRobotsFull(res.body);
   checks.push(
