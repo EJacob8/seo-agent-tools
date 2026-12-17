@@ -190,9 +190,26 @@ export function isPrivateIp(ip: string): boolean {
       return true;
     }
     if (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) return true; // link-local fe80::/10
+    if (b[0] === 0xfe && (b[1] & 0xc0) === 0xc0) return true; // site-local fec0::/10 (deprecated)
     if ((b[0] & 0xfe) === 0xfc) return true; // unique local fc00::/7
     if (b[0] === 0xff) return true; // multicast ff00::/8
     if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x0d && b[3] === 0xb8) return true; // documentation 2001:db8::/32
+    // Teredo 2001::/32 tunnels IPv4 (the server address is embedded in the
+    // next 32 bits), so it is never a legitimate public web target.
+    if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) return true;
+    // Benchmarking 2001:2::/48
+    if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x02 && b[4] === 0x00 && b[5] === 0x00) return true;
+    // 6to4 2002::/16 embeds an IPv4 address in bits 16-48 (e.g.
+    // 2002:7f00:0001:: embeds 127.0.0.1); block the whole special-use
+    // range rather than only the embedded-private cases.
+    if (b[0] === 0x20 && b[1] === 0x02) return true;
+    // Discard-only 100::/64
+    if (
+      b[0] === 0x01 && b[1] === 0x00 && b[2] === 0x00 && b[3] === 0x00 &&
+      b[4] === 0x00 && b[5] === 0x00 && b[6] === 0x00 && b[7] === 0x00
+    ) {
+      return true;
+    }
     return false;
   }
   return true; // not a parseable IP — treat as unsafe when used as an IP
