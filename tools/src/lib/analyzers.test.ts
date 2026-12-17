@@ -980,6 +980,33 @@ describe("structured data: non-rendered markup", () => {
     }
   });
 
+  it("does not count JSON-LD inside <noscript> or inline <svg> (#233)", async () => {
+    const ld = (type: string) => `<script type="application/ld+json">{"@context":"https://schema.org","@type":"${type}","name":"x"}</script>`;
+    const pages = [
+      `<html><head><title>T</title><noscript>${ld("Organization")}</noscript></head><body><h1>Hi</h1></body></html>`,
+      `<html><head><title>T</title></head><body><h1>Hi</h1><svg viewBox="0 0 1 1"><g>${ld("Organization")}</g></svg></body></html>`,
+      `<html><head><title>T</title></head><body><h1>Hi</h1><NOSCRIPT data-x=">">${ld("Organization")}</NOSCRIPT ></body></html>`,
+    ];
+    for (const body of pages) {
+      const result = await runAnalyzer("schema", makeFetchResult(body));
+      assert.equal(checkStatus(result, "JSON-LD present"), "fail", body);
+      assert.equal(checkStatus(result, "Schema types found"), "warn", body);
+      const local = await runAnalyzer("local", makeFetchResult(body.replace("Organization", "LocalBusiness")));
+      assert.equal(checkStatus(local, "LocalBusiness schema"), "fail", body);
+    }
+  });
+
+  it("still reads JSON-LD next to a <noscript> or an <svg>, and a `</noscript>` in its text (#233)", async () => {
+    const body =
+      `<html><head><title>T</title><noscript><img src="/pixel.gif" alt=""></noscript>` +
+      `<script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","headline":"<noscript></noscript>"}</script></head>` +
+      `<body><svg><path d="M0 0"/></svg><h1>Hi</h1></body></html>`;
+    const result = await runAnalyzer("schema", makeFetchResult(body));
+    assert.match(result.checks.find((c) => c.label === "JSON-LD present")?.detail ?? "", /^1 JSON-LD block found/);
+    assert.equal(checkStatus(result, "JSON-LD is valid JSON"), "pass");
+    assert.equal(checkStatus(result, "Article required fields"), "pass");
+  });
+
   it("gives the Local SEO and Competitor checks no types from inert JSON-LD", async (t) => {
     const body = GHOST_PAGE.replace('"Product"', '"LocalBusiness"');
     t.after(
