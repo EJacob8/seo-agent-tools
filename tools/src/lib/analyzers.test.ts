@@ -951,6 +951,54 @@ describe("ai-readiness analyzer", () => {
   });
 });
 
+describe("ai-readiness: robots.txt that cannot be read (#210)", () => {
+  const run = async (robots: StubRoute | "no answer") => {
+    const routes = goodPageRoutes();
+    delete routes[`${ORIGIN}/robots.txt`];
+    if (robots !== "no answer") routes[`${ORIGIN}/robots.txt`] = robots;
+    const restoreStub = installFetchStub(routes);
+    const stubbed = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (robots === "no answer" && url === `${ORIGIN}/robots.txt`) throw new TypeError("fetch failed");
+      return stubbed(input, init);
+    }) as typeof fetch;
+    try {
+      return await runSeoCheck("ai-readiness", { url: `${ORIGIN}/` });
+    } finally {
+      restoreStub();
+    }
+  };
+  const detail = (result: { checks: { label: string; detail: string }[] }, label: string) => result.checks.find((c) => c.label === label)?.detail ?? "";
+
+  for (const status of [500, 503]) {
+    it(`fails "AI search bots allowed" on HTTP ${status}`, async () => {
+      const result = await run({ status, body: "Service Unavailable" });
+      assert.equal(checkStatus(result, "AI search bots allowed"), "fail");
+      assert.match(detail(result, "AI search bots allowed"), new RegExp(`answered HTTP ${status}.*RFC 9309`));
+      assert.equal(checkStatus(result, "AI training bots"), "warn");
+      assert.doesNotMatch(result.summary, /well set up/);
+    });
+  }
+
+  it("warns when robots.txt does not answer at all", async () => {
+    const result = await run("no answer");
+    assert.equal(checkStatus(result, "AI search bots allowed"), "warn");
+    assert.match(detail(result, "AI search bots allowed"), /did not answer.*could not be verified/);
+    assert.equal(checkStatus(result, "AI training bots"), "warn");
+    assert.doesNotMatch(result.summary, /well set up/);
+  });
+
+  it("still passes a 404 or 410 robots.txt as allowed by default", async () => {
+    for (const status of [404, 410]) {
+      const result = await run({ status, body: "Not found" });
+      assert.equal(checkStatus(result, "AI search bots allowed"), "pass", String(status));
+      assert.match(detail(result, "AI search bots allowed"), /No robots\.txt — AI search bots are allowed by default/);
+      assert.equal(checkStatus(result, "AI training bots"), "pass", String(status));
+    }
+  });
+});
+
 describe("competitor analyzer", () => {
 
   it("counts unique schema types from arrays and strings, not malformed JSON-LD", async (t) => {
