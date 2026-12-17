@@ -1771,17 +1771,27 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
     fetchSafeOrNull(origin + "/llms.txt", 256 * 1024),
     fetchSafeOrNull(origin + "/robots.txt", 256 * 1024),
   ]);
-  const llmsOk = !!llmsRes && llmsRes.status === 200 && llmsRes.body.trim().length > 0;
+  // An llms.txt is markdown that opens with a "# Title" heading. A host that
+  // answers every path with its HTML shell gives a 200 full of https://
+  // asset URLs, which used to pass both checks (#211). Like BotView, require
+  // the heading and count markdown links, not raw URLs.
+  const llmsBody = llmsRes && llmsRes.status === 200 ? llmsRes.body.replace(/^\uFEFF/, "").trimStart() : "";
+  const llmsServed = llmsBody.length > 0;
+  const llmsOk = llmsServed && /^#[ \t]+\S/.test(llmsBody);
   checks.push(
     mk(
       "llms.txt present",
       llmsOk ? "pass" : "fail",
-      llmsOk ? `${origin}/llms.txt exists (${Math.round(llmsRes.body.length / 1024)} KB) — AI crawlers get a clean map of your key pages.` : `No llms.txt at ${origin}/llms.txt — AI engines have to guess your site structure.`,
+      llmsOk && llmsRes
+        ? `${origin}/llms.txt exists (${Math.round(llmsRes.body.length / 1024)} KB) — AI crawlers get a clean map of your key pages.`
+        : llmsServed
+          ? `${origin}/llms.txt answers HTTP 200 but is not an llms.txt: ${llmsBody.startsWith("<") ? "it is an HTML page" : "it does not open with a markdown “# Title” heading"}. AI engines have to guess your site structure.`
+          : `No llms.txt at ${origin}/llms.txt — AI engines have to guess your site structure.`,
       3,
     ),
   );
-  if (llmsOk && llmsRes) {
-    const links = (llmsRes.body.match(/https?:\/\//g) ?? []).length;
+  if (llmsOk) {
+    const links = (llmsBody.match(/\[[^\]]+\]\(\s*https?:\/\/[^)\s]+[^)]*\)/g) ?? []).length;
     checks.push(
       mk("llms.txt links to key pages", links >= 3 ? "pass" : "warn", `llms.txt contains ${links} link(s); at least 3 key-page links is a good baseline.`),
     );
