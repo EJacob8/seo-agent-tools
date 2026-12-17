@@ -2532,8 +2532,10 @@ async function analyzeHeadings(url: string, page: FetchResult): Promise<SeoToolR
 /* ---------------- 15. Readability ---------------- */
 
 export function extractVisibleText(html: string): string {
-  const noBlocks = html.replace(/<(script|style|noscript|template|svg)\b(?:[^>"']+|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1>/gi, " ");
-  return stripTags(noBlocks)
+  // stripNonRenderedBlocks also drops HTML comments, which this used to
+  // keep: draft notes in a comment inflated the word and sentence counts
+  // behind the readability scores (#212).
+  return stripTags(stripNonRenderedBlocks(html))
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
