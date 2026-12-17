@@ -2156,6 +2156,59 @@ export function collectLinks(html: string, finalUrl: string): LinkInfo[] {
   return out;
 }
 
+/**
+ * In-page fragment links (`#pricing`, or a same-page URL ending in
+ * `#pricing`) whose target does not exist on the page, as `#fragment`
+ * strings, deduplicated. collectLinks()/countLinks() skip `#` hrefs, so a
+ * table of contents full of dead anchors used to pass the broken-link spot
+ * check cleanly (#246). A target is any element's `id`, or a legacy
+ * `<a name="…">`, in rendered markup only — an id inside a comment or
+ * <template> is not a target a visitor can land on. A bare `#` and `#top`
+ * always resolve (top of the page), and fragments are percent-decoded
+ * before matching, as browsers do; id matching itself is case-sensitive.
+ * Fragments on other pages are left to that page's own audit.
+ */
+export function findBrokenFragmentLinks(html: string, finalUrl: string): string[] {
+  const renderedHtml = stripNonRenderedBlocks(html);
+  const targets = new Set<string>();
+  for (const tag of renderedHtml.match(new RegExp(`<[a-z][a-z0-9-]*\\b${TAG_ATTRS}>`, "gi")) ?? []) {
+    const id = attr(tag, "id");
+    if (id) targets.add(id);
+    if (/^<a\b/i.test(tag)) {
+      const name = attr(tag, "name");
+      if (name) targets.add(name);
+    }
+  }
+  const page = new URL(finalUrl);
+  page.hash = "";
+  const broken: string[] = [];
+  const seen = new Set<string>();
+  for (const tag of allTags(renderedHtml, "a")) {
+    const href = attr(tag, "href");
+    if (!href) continue;
+    let u: URL;
+    try {
+      u = new URL(href, finalUrl);
+    } catch {
+      continue;
+    }
+    if (!/^https?:$/.test(u.protocol) || !u.hash) continue;
+    const raw = u.hash.slice(1);
+    u.hash = "";
+    if (u.toString() !== page.toString()) continue;
+    let fragment = raw;
+    try {
+      fragment = decodeURIComponent(raw);
+    } catch {
+      // A malformed % escape is matched as written.
+    }
+    if (!fragment || fragment.toLowerCase() === "top" || targets.has(fragment) || seen.has(fragment)) continue;
+    seen.add(fragment);
+    broken.push(`#${raw}`);
+  }
+  return broken;
+}
+
 /* ---------------- 9. Local SEO ---------------- */
 
 async function analyzeLocal(url: string, page: FetchResult): Promise<SeoToolResult> {
@@ -2353,13 +2406,24 @@ async function analyzeInternal(url: string, page: FetchResult): Promise<SeoToolR
     }),
   );
   const broken = results.filter((r) => r.status === 0 || r.status >= 400);
+  // Dead in-page anchors are broken internal links too: no fetch can see
+  // them, the target either exists in this page's markup or it does not.
+  const brokenFragments = findBrokenFragmentLinks(page.body, page.finalUrl);
+  const brokenDetail = [
+    broken.length > 0
+      ? `${broken.length} of ${results.length} spot-checked internal targets are broken: ${broken.map((b) => `${b.u} (${b.status || "unreachable"})`).join("; ")}`
+      : null,
+    brokenFragments.length > 0
+      ? `${brokenFragments.length} in-page anchor(s) point at a fragment with no matching id/name target on this page: ${brokenFragments.join(", ")}`
+      : null,
+  ].filter(Boolean);
   checks.push(
     mk(
       "Broken internal links (spot check)",
-      broken.length === 0 ? "pass" : "fail",
-      broken.length === 0
-        ? `All ${results.length} spot-checked internal targets respond with a success/redirect status.`
-        : `${broken.length} of ${results.length} spot-checked internal targets are broken: ${broken.map((b) => `${b.u} (${b.status || "unreachable"})`).join("; ")}.`,
+      brokenDetail.length === 0 ? "pass" : "fail",
+      brokenDetail.length === 0
+        ? `All ${results.length} spot-checked internal targets respond with a success/redirect status, and no dead in-page anchors (#section links without a matching id/name) were found.`
+        : `${brokenDetail.join(". ")}.`,
       2,
     ),
   );
@@ -2375,12 +2439,19 @@ async function analyzeInternal(url: string, page: FetchResult): Promise<SeoToolR
         status: sampleRes && (sampleRes.status === 0 || sampleRes.status >= 400) ? "fail" : "pass",
       };
     });
+  for (const fragment of brokenFragments) {
+    items.push({
+      label: fragment,
+      value: "in-page anchor · no matching id/name target on this page",
+      status: "fail",
+    });
+  }
   return finish(
     "internal",
     url,
     page,
     checks,
-    `${internal.length} internal links to ${targets.size} unique targets; ${broken.length} broken in the spot check.`,
+    `${internal.length} internal links to ${targets.size} unique targets; ${broken.length + brokenFragments.length} broken in the spot check.`,
     { items },
   );
 }
