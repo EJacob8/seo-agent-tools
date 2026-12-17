@@ -820,6 +820,33 @@ describe("local analyzer", () => {
     assert.equal(checkStatus(result, "Address signals"), "fail");
     assert.equal(checkStatus(result, "Opening hours"), "fail");
   });
+
+  it("passes the phone check for an international number with a tel: link", async () => {
+    const html = `<html><body><p>Call us on +44 20 7946 0958</p><a href="tel:+442079460958">Call us</a></body></html>`;
+    const result = await runAnalyzer("local", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Phone number on page"), "pass");
+    assert.equal(result.items?.find((i) => i.label === "Phone")?.value, "+442079460958");
+  });
+
+  it("passes the phone check when the number exists only as a tel: link", async () => {
+    const html = `<html><body><a href="tel:+92-300-1234567">Call us</a></body></html>`;
+    const result = await runAnalyzer("local", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Phone number on page"), "pass");
+    assert.equal(result.items?.find((i) => i.label === "Phone")?.value, "+92-300-1234567");
+  });
+
+  it("passes the phone check for an international number in text alone", async () => {
+    const html = `<html><body><p>Telefon: +49 30 901820</p></body></html>`;
+    const result = await runAnalyzer("local", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Phone number on page"), "pass");
+    assert.equal(result.items?.find((i) => i.label === "Phone")?.value, "+49 30 901820");
+  });
+
+  it("still fails the phone check for a too-short tel: link", async () => {
+    const html = `<html><body><a href="tel:12345">Call us</a></body></html>`;
+    const result = await runAnalyzer("local", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Phone number on page"), "fail");
+  });
 });
 
 describe("backlinks analyzer", () => {

@@ -2039,9 +2039,29 @@ async function analyzeLocal(url: string, page: FetchResult): Promise<SeoToolResu
     items.push({ label: "Schema types", value: [...types].join(", ") || "none", status: localTypes.length > 0 ? "pass" : "warn" });
   }
   const text = visibleText(html);
-  const phone = text.match(/(\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}/)?.[0];
+  // Tap-to-call links count even when the visible anchor text is just
+  // "Call us", and international (+country code) numbers count alongside
+  // North-American 3-3-4 numbers. A candidate must hold 7–15 digits
+  // (the E.164 range) so short codes and stray "+2026"-style text fail.
+  const telHref = stripNonRenderedBlocks(html).match(/href\s*=\s*(?:"tel:([^"]+)"|'tel:([^']+)'|tel:([^\s>"']+))/i);
+  const telNumber = telHref ? (telHref[1] ?? telHref[2] ?? telHref[3]).split(";")[0].trim() : undefined;
+  const digitCount = (s: string) => s.replace(/\D/g, "").length;
+  const phoneFromTel =
+    telNumber && /^\+?[\d\s.()-]+$/.test(telNumber) && digitCount(telNumber) >= 7 && digitCount(telNumber) <= 15 ? telNumber : undefined;
+  const intlCandidate = text.match(/\+\d{7,15}\b|\+\d{1,3}(?:[\s.-]\(?\d{1,7}\)?){2,5}/)?.[0]?.trim();
+  const phoneFromText =
+    text.match(/(\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}/)?.[0] ??
+    (intlCandidate && digitCount(intlCandidate) >= 7 && digitCount(intlCandidate) <= 15 ? intlCandidate : undefined);
+  const phone = phoneFromTel ?? phoneFromText;
   checks.push(
-    mk("Phone number on page", phone ? "pass" : "fail", phone ? `Phone number found in page text: ${phone}.` : "No phone number pattern found in the page text — local customers need a tap-to-call number.", 2),
+    mk(
+      "Phone number on page",
+      phone ? "pass" : "fail",
+      phone
+        ? `Phone number found ${phoneFromTel ? "in a tel: link" : "in page text"}: ${phone}.`
+        : "No phone number or tel: link found on the page — local customers need a tap-to-call number.",
+      2,
+    ),
   );
   if (phone) items.push({ label: "Phone", value: phone, status: "pass" });
   const street = text.match(/\b\d{1,6}\s+[A-Z][A-Za-z0-9.' ]{2,40}?\b(Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Suite|Ste|Highway|Hwy|Court|Ct|Parkway|Pkwy)\b\.?/i)?.[0];
