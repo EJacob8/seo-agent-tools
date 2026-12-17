@@ -1121,6 +1121,17 @@ function readJsonLd(html: string) {
   return { blockCount, parsed, invalid };
 }
 
+/**
+ * A JSON-LD `@type` as its bare schema.org name. Types may be written in full,
+ * as `https://schema.org/Product`, `http://www.schema.org/Product` or the
+ * compact `schema:Product`; REQUIRED_FIELDS, the offer-price check and the
+ * local and competitor checks all key on `Product`, so a full IRI got none of
+ * them (#229). Types from any other vocabulary are kept as written.
+ */
+function schemaTypeName(type: string): string {
+  return type.trim().replace(/^(?:https?:\/\/(?:www\.)?schema\.org\/|schema:)/i, "");
+}
+
 function collectSchemaNodes(parsed: unknown[]): TypedSchemaNode[] {
   const typedNodes: TypedSchemaNode[] = [];
   const pending = parsed.slice().reverse();
@@ -1131,10 +1142,10 @@ function collectSchemaNodes(parsed: unknown[]): TypedSchemaNode[] {
       const rec = node as Record<string, unknown>;
       const types = rec["@type"];
       if (typeof types === "string") {
-        typedNodes.push({ type: types, node: rec });
+        typedNodes.push({ type: schemaTypeName(types), node: rec });
       } else if (Array.isArray(types)) {
         for (const type of types) {
-          if (typeof type === "string") typedNodes.push({ type, node: rec });
+          if (typeof type === "string") typedNodes.push({ type: schemaTypeName(type), node: rec });
         }
       }
     }

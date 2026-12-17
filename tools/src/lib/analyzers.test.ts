@@ -182,6 +182,27 @@ describe("schema analyzer", () => {
     ]);
   });
 
+  it("reads an @type written as a schema.org URL as the bare type (#229)", async () => {
+    for (const type of ["https://schema.org/Product", "http://www.schema.org/Product", "schema:Product", "HTTPS://SCHEMA.ORG/Product"]) {
+      const body = `<html><head><title>Product page</title><script type="application/ld+json">{"@context":"https://schema.org","@type":${JSON.stringify(type)},"name":"Kettle"}</script></head><body><h1>Kettle</h1></body></html>`;
+      const result = await runAnalyzer("schema", makeFetchResult(body));
+      assert.match(result.checks.find((c) => c.label === "Schema types found")?.detail ?? "", /Types detected: Product\./, type);
+      assert.equal(checkStatus(result, "Product required fields"), "warn", type);
+      assert.match(result.checks.find((c) => c.label === "Product required fields")?.detail ?? "", /offers/, type);
+      assert.equal(checkStatus(result, "Product offer price"), "fail", type);
+    }
+  });
+
+  it("normalises a schema.org URL inside an @type array and the local check (#229)", async () => {
+    const body = `<html><head><title>Bakery</title><script type="application/ld+json">{"@context":"https://schema.org","@type":["https://schema.org/Bakery","https://schema.org/LocalBusiness"],"name":"Crumbs"}</script></head><body><h1>Crumbs</h1></body></html>`;
+    const schema = await runAnalyzer("schema", makeFetchResult(body));
+    assert.match(schema.checks.find((c) => c.label === "Schema types found")?.detail ?? "", /Types detected: Bakery, LocalBusiness\./);
+    assert.equal(checkStatus(schema, "LocalBusiness required fields"), "pass");
+    const local = await runAnalyzer("local", makeFetchResult(body));
+    assert.equal(checkStatus(local, "LocalBusiness schema"), "pass");
+    assert.doesNotMatch(local.checks.find((c) => c.label === "LocalBusiness schema")?.detail ?? "", /schema\.org/);
+  });
+
   it("fails valid-JSON for an unparseable block (score 56)", async (t) => {
     const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: SCHEMA_INVALID_HTML } }));
     t.after(restore);
