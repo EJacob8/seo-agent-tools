@@ -484,6 +484,46 @@ function getMeta(html: string, key: string, byProperty = false): string | null {
   return null;
 }
 
+// Robots metas a page can be deindexed with: the generic one and the
+// crawler-specific ones for the engines this tool reports on.
+const ROBOTS_META_NAMES: { name: string; engine: string }[] = [
+  { name: "robots", engine: "search engines" },
+  { name: "googlebot", engine: "Google" },
+  { name: "bingbot", engine: "Bing" },
+];
+
+interface RobotsMetaDirective {
+  name: string;
+  engine: string;
+  content: string;
+  noindex: boolean;
+}
+
+/**
+ * The robots, googlebot and bingbot metas the page declares, each marked
+ * `noindex` when its content carries `noindex` or `none` (which means
+ * noindex, nofollow). Only the generic robots meta used to be read, and only
+ * for "noindex", so `content="none"` and `<meta name="googlebot"
+ * content="noindex">` were reported as indexable (#228).
+ */
+function robotsMetaDirectives(html: string): RobotsMetaDirective[] {
+  const found: RobotsMetaDirective[] = [];
+  for (const { name, engine } of ROBOTS_META_NAMES) {
+    const content = getMeta(html, name);
+    if (content === null) continue;
+    const tokens = content.toLowerCase().split(/[\s,]+/);
+    found.push({ name, engine, content, noindex: tokens.includes("noindex") || tokens.includes("none") });
+  }
+  return found;
+}
+
+/** "Robots meta: “none” (noindex, nofollow) — this page asks search engines NOT to index it." */
+function noindexDetail(d: RobotsMetaDirective): string {
+  const label = d.name === "robots" ? "Robots meta" : `${d.name} meta`;
+  const none = d.content.toLowerCase().split(/[\s,]+/).includes("none") ? " (“none” means noindex, nofollow)" : "";
+  return `${label}: “${d.content}”${none} — this page asks ${d.engine} NOT to index it.`;
+}
+
 /**
  * Every canonical href declared on the page, in document order, with
  * empty/whitespace-only hrefs dropped: an empty canonical is not a
@@ -940,7 +980,7 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
     } else {
       const target = canonicalUrl ? await fetchSafeOrNull(canonicalUrl) : null;
       const targetNoindex = target
-        ? /noindex/i.test(getMeta(target.body, "robots") ?? "") ||
+        ? robotsMetaDirectives(target.body).some((d) => d.noindex) ||
           /noindex/i.test(target.headers.get("x-robots-tag") ?? "")
         : false;
       checks.push(
@@ -977,11 +1017,16 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
     ),
   );
   const robotsMeta = (getMeta(html, "robots") ?? "").toLowerCase();
+  const noindexMetas = robotsMetaDirectives(html).filter((d) => d.noindex);
   checks.push(
     mk(
       "Robots meta",
-      /noindex/.test(robotsMeta) ? "fail" : "pass",
-      robotsMeta ? `Robots meta: “${robotsMeta}”${/noindex/.test(robotsMeta) ? " — this page asks search engines NOT to index it." : ""}` : "No robots meta tag — the page is indexable by default.",
+      noindexMetas.length > 0 ? "fail" : "pass",
+      noindexMetas.length > 0
+        ? noindexMetas.map(noindexDetail).join(" ")
+        : robotsMeta
+          ? `Robots meta: “${robotsMeta}”`
+          : "No robots meta tag — the page is indexable by default.",
       2,
     ),
   );
@@ -1559,14 +1604,23 @@ async function analyzeMetaTags(url: string, page: FetchResult): Promise<SeoToolR
   const twitterCard = getMeta(html, "twitter:card");
   add("Twitter card", twitterCard, 1, "warn");
   const robotsMeta = getMeta(html, "robots");
+  const robotsDirectives = robotsMetaDirectives(html);
+  const noindexMetas = robotsDirectives.filter((d) => d.noindex);
   checks.push(
     mk(
       "Robots meta",
-      robotsMeta && /noindex/i.test(robotsMeta) ? "fail" : "pass",
-      robotsMeta ? `Robots meta: “${robotsMeta}”${/noindex/i.test(robotsMeta) ? " — noindex is set!" : ""}` : "Not set — page is indexable by default (good).",
+      noindexMetas.length > 0 ? "fail" : "pass",
+      noindexMetas.length > 0
+        ? noindexMetas.map(noindexDetail).join(" ")
+        : robotsMeta
+          ? `Robots meta: “${robotsMeta}”`
+          : "Not set — page is indexable by default (good).",
     ),
   );
-  items.push({ label: "Robots meta", value: robotsMeta ?? "not set (indexable)", status: robotsMeta && /noindex/i.test(robotsMeta) ? "fail" : "pass" });
+  items.push({ label: "Robots meta", value: robotsMeta ?? "not set (indexable)", status: robotsDirectives.some((d) => d.name === "robots" && d.noindex) ? "fail" : "pass" });
+  for (const d of robotsDirectives) {
+    if (d.name !== "robots") items.push({ label: `${d.name} meta`, value: d.content, status: d.noindex ? "fail" : "pass" });
+  }
   add("Viewport", getMeta(html, "viewport"));
   const charsetTag = allTags(html, "meta").find((t) => attr(t, "charset") !== null);
   const charset = charsetTag ? attr(charsetTag, "charset") : getMeta(html, "content-type");

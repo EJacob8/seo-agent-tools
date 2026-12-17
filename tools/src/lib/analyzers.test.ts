@@ -524,6 +524,51 @@ describe("on-page analyzer", () => {
   });
 });
 
+describe("robots meta: none and crawler-specific metas (#228)", () => {
+  const page = (metas: string) => `<html><head><title>T</title>${metas}</head><body><h1>Hi</h1></body></html>`;
+  const detail = (result: { checks: { label: string; detail: string }[] }) => result.checks.find((c) => c.label === "Robots meta")?.detail ?? "";
+  const robotsCheck = async (tool: "technical" | "metatags", metas: string) => {
+    if (tool === "technical") {
+      const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page(metas) } }));
+      try {
+        return await runSeoCheck("technical", { url: `${ORIGIN}/` });
+      } finally {
+        restore();
+      }
+    }
+    return runAnalyzer("metatags", makeFetchResult(page(metas)));
+  };
+
+  for (const tool of ["technical", "metatags"] as const) {
+    it(`${tool}: content="none" blocks indexing`, async () => {
+      const result = await robotsCheck(tool, `<meta name="robots" content="none">`);
+      assert.equal(checkStatus(result, "Robots meta"), "fail");
+      assert.match(detail(result), /Robots meta: “none” \(“none” means noindex, nofollow\) — this page asks search engines NOT to index it\./);
+    });
+
+    it(`${tool}: a googlebot or bingbot noindex blocks indexing, naming the engine`, async () => {
+      const google = await robotsCheck(tool, `<meta name="robots" content="index, follow"><meta name="Googlebot" content="noindex">`);
+      assert.equal(checkStatus(google, "Robots meta"), "fail");
+      assert.match(detail(google), /googlebot meta: “noindex” — this page asks Google NOT to index it\./);
+      const bing = await robotsCheck(tool, `<meta name="bingbot" content="NONE">`);
+      assert.equal(checkStatus(bing, "Robots meta"), "fail");
+      assert.match(detail(bing), /asks Bing NOT to index it/);
+    });
+
+    it(`${tool}: index directives and other crawlers' metas still pass`, async () => {
+      for (const metas of [`<meta name="robots" content="index, follow, max-snippet:-1">`, `<meta name="googlebot" content="nosnippet">`, `<meta name="robots" content="nonetheless">`]) {
+        assert.equal(checkStatus(await robotsCheck(tool, metas), "Robots meta"), "pass", metas);
+      }
+    });
+  }
+
+  it("metatags lists a crawler-specific meta in the table", async () => {
+    const result = await runAnalyzer("metatags", makeFetchResult(page(`<meta name="googlebot" content="noindex">`)));
+    assert.deepEqual(result.items?.find((i) => i.label === "googlebot meta"), { label: "googlebot meta", value: "noindex", status: "fail" });
+    assert.equal(result.items?.find((i) => i.label === "Robots meta")?.status, "pass");
+  });
+});
+
 describe("meta-tags analyzer", () => {
   it("scores 100 when every tag is present", async (t) => {
     const restore = installFetchStub(goodPageRoutes());
