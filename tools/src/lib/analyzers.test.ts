@@ -273,6 +273,37 @@ describe("schema analyzer", () => {
     assert.equal(checkStatus(result, "JSON-LD is valid JSON"), "fail");
   });
 
+  describe("Product offer price with an AggregateOffer (#231)", () => {
+    const productWith = (offers: unknown) =>
+      `<html><head><title>t</title><script type="application/ld+json">${JSON.stringify({ "@context": "https://schema.org", "@type": "Product", name: "Kettle", offers })}</script></head><body><h1>t</h1></body></html>`;
+    const priceCheck = async (offers: unknown) =>
+      (await runAnalyzer("schema", makeFetchResult(productWith(offers)))).checks.find((c) => c.label === "Product offer price");
+
+    it("passes lowPrice/highPrice with priceCurrency and cites the range", async () => {
+      const check = await priceCheck({ "@type": "AggregateOffer", lowPrice: "10", highPrice: "20", priceCurrency: "USD" });
+      assert.equal(check?.status, "pass");
+      assert.match(check?.detail ?? "", /price range \(10–20\) and currency \(USD\)/);
+    });
+
+    it("passes lowPrice alone with priceCurrency, and numeric prices", async () => {
+      const check = await priceCheck({ "@type": "AggregateOffer", lowPrice: 9.5, priceCurrency: "EUR", offerCount: 4 });
+      assert.equal(check?.status, "pass");
+      assert.match(check?.detail ?? "", /price range \(9\.5 and up\)/);
+    });
+
+    it("still fails without priceCurrency or without any price", async () => {
+      assert.equal((await priceCheck({ "@type": "AggregateOffer", lowPrice: "10", highPrice: "20" }))?.status, "fail");
+      assert.equal((await priceCheck({ "@type": "AggregateOffer", highPrice: "20", priceCurrency: "USD" }))?.status, "fail");
+      assert.equal((await priceCheck({ "@type": "AggregateOffer", lowPrice: "", priceCurrency: "USD" }))?.status, "fail");
+    });
+
+    it("keeps the single-price wording for an Offer", async () => {
+      const check = await priceCheck({ "@type": "Offer", price: "15", priceCurrency: "USD" });
+      assert.equal(check?.status, "pass");
+      assert.match(check?.detail ?? "", /Offer carries price \(15\) and currency \(USD\)/);
+    });
+  });
+
   it("scores 25 with no structured data at all", async (t) => {
     const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: SCHEMA_NONE_HTML } }));
     t.after(restore);
