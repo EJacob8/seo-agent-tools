@@ -1075,6 +1075,19 @@ function getPath(obj: unknown, path: string): unknown {
   return cur;
 }
 
+/**
+ * Whether a required schema field carries no value: absent, null, false, a
+ * blank string, or an empty array or object. Only undefined and "" used to
+ * count, so `"headline": null` or `"offers": []` passed (#230).
+ */
+function isMissingSchemaValue(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return true;
+  if (typeof value === "string") return value.trim() === "";
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === "object") return Object.keys(value as object).length === 0;
+  return false;
+}
+
 interface TypedSchemaNode {
   type: string;
   node: Record<string, unknown>;
@@ -1205,14 +1218,14 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
     const req = REQUIRED_FIELDS[type];
     if (!req || checkedTypes.has(type)) continue;
     checkedTypes.add(type);
-    const missing = req.filter((f) => getPath(node, f) === undefined || getPath(node, f) === "");
+    const missing = req.filter((f) => isMissingSchemaValue(getPath(node, f)));
     checks.push(
       mk(
         `${type} required fields`,
         missing.length === 0 ? "pass" : "warn",
         missing.length === 0
           ? `${type} includes its required field${req.length === 1 ? "" : "s"} (${req.join(", ")}).`
-          : `${type} is missing recommended required field(s): ${missing.join(", ")}.`,
+          : `${type} is missing or leaves empty recommended required field(s): ${missing.join(", ")}.`,
       ),
     );
   }
