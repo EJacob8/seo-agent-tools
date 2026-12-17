@@ -65,7 +65,7 @@ describe("technical analyzer", () => {
     });
     t.after(restore);
     const result = await runSeoCheck("technical", { url: `${ORIGIN}/broken` });
-    assert.equal(result.score, 61);
+    assert.equal(result.score, 64);
     assert.equal(checkStatus(result, "HTTP status"), "fail");
     assert.equal(checkStatus(result, "HTTPS"), "pass");
     assert.equal(checkStatus(result, "Title tag"), "pass");
@@ -74,7 +74,8 @@ describe("technical analyzer", () => {
     assert.equal(checkStatus(result, "H1 heading"), "fail");
     assert.equal(checkStatus(result, "Mobile viewport"), "fail");
     assert.equal(checkStatus(result, "Character encoding"), "warn");
-    assert.equal(checkStatus(result, "robots.txt reachable"), "fail");
+    // The stub answers 404 for robots.txt: no file, everything allowed (#225).
+    assert.equal(checkStatus(result, "robots.txt reachable"), "warn");
     assert.equal(checkStatus(result, "sitemap.xml reachable"), "warn");
     assert.match(result.summary, /technical problems found/);
   });
@@ -342,13 +343,40 @@ describe("robots analyzer", () => {
     assert.equal(checkStatus(result, "Important paths open"), "warn");
   });
 
-  it("scores 0 with no robots.txt at all", async (t) => {
+  it("warns (score 50) on a 404 robots.txt: no file means everything is allowed (#225)", async (t) => {
     const restore = installFetchStub({ [`${ORIGIN}/`]: { status: 200, body: GOOD_HTML } });
     t.after(restore);
     const result = await runSeoCheck("robots", { url: `${ORIGIN}/` });
-    assert.equal(result.score, 0);
-    assert.equal(checkStatus(result, "robots.txt exists"), "fail");
+    assert.equal(result.score, 50);
+    assert.equal(checkStatus(result, "robots.txt exists"), "warn");
+    assert.match(result.checks[0].detail, /returns 404 — there is no robots\.txt, so crawlers may crawl everything/);
+    assert.match(result.summary, /allowed by default/);
     assert.equal(result.checks.length, 1);
+  });
+
+  it("scores 0 when robots.txt answers 5xx or not at all (#225)", async (t) => {
+    for (const robots of [{ status: 503, body: "busy" }, { status: 500, body: "" }, null]) {
+      const routes: Record<string, StubRoute> = { [`${ORIGIN}/`]: { status: 200, body: GOOD_HTML } };
+      if (robots) routes[`${ORIGIN}/robots.txt`] = robots;
+      const restore = installFetchStub(routes);
+      const stubbed = globalThis.fetch;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        if (!robots && String(input instanceof Request ? input.url : input) === `${ORIGIN}/robots.txt`) throw new TypeError("fetch failed");
+        return stubbed(input, init);
+      }) as typeof fetch;
+      try {
+        const label = robots ? String(robots.status) : "no answer";
+        const result = await runSeoCheck("robots", { url: `${ORIGIN}/` });
+        assert.equal(result.score, 0, label);
+        assert.equal(checkStatus(result, "robots.txt exists"), "fail", label);
+        assert.match(result.checks[0].detail, robots ? new RegExp(`HTTP ${robots.status}.*disallowing the whole site`) : /no response/, label);
+        assert.match(result.summary, /could not be read/, label);
+        const technical = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+        assert.equal(checkStatus(technical, "robots.txt reachable"), "fail", label);
+      } finally {
+        restore();
+      }
+    }
   });
 });
 
