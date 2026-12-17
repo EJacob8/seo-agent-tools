@@ -3573,11 +3573,13 @@ async function analyzeHreflang(url: string, page: FetchResult): Promise<SeoToolR
   const html = page.body;
   const checks: WCheck[] = [];
   const entries: { lang: string; href: string }[] = [];
-  for (const m of html.matchAll(/<link\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi)) {
-    const tag = m[0];
-    if (!/rel\s*=\s*["'][^"']*alternate/i.test(tag)) continue;
-    const lang = tag.match(/hreflang\s*=\s*["']([^"']+)["']/i)?.[1];
-    const href = tag.match(/href\s*=\s*["']([^"']+)["']/i)?.[1];
+  // Rendered link tags only, read with attr(): a raw-HTML regex counted a
+  // commented-out or <template> hreflang set, read data-hreflang/data-href
+  // as hreflang/href, and missed valid unquoted values (#254).
+  for (const tag of allTags(stripNonRenderedBlocks(html), "link")) {
+    if (!(attr(tag, "rel") ?? "").toLowerCase().split(/\s+/).includes("alternate")) continue;
+    const lang = (attr(tag, "hreflang") ?? "").trim();
+    const href = (attr(tag, "href") ?? "").trim();
     if (lang && href) entries.push({ lang: lang.toLowerCase(), href });
   }
   // HTTP Link header can carry the same annotations.

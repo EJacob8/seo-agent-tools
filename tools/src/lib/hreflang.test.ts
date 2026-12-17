@@ -72,3 +72,44 @@ describe("hreflang analyzer check bands", () => {
     assert.deepEqual(result.items?.map(item => item.label), ["x-default", "en", "fr-fr"]);
   });
 });
+
+describe("hreflang link parsing (#254)", () => {
+  const run = async (body: string) => {
+    const restore = installFetchStub({ [pageUrl]: { status: 200, body } });
+    try {
+      return await runSeoCheck("hreflang", { url: pageUrl });
+    } finally {
+      restore();
+    }
+  };
+  const present = (result: { checks: { label: string; status: string; detail: string }[] }) =>
+    result.checks.find((c) => c.label === "Hreflang annotations present");
+
+  it("ignores a commented-out or <template> hreflang set", async () => {
+    for (const body of [
+      `<!-- <link rel="alternate" hreflang="fr" href="${ORIGIN}/fr/"> -->`,
+      `<template><link rel="alternate" hreflang="fr" href="${ORIGIN}/fr/"></template>`,
+    ]) {
+      assert.equal(present(await run(body))?.status, "warn", body);
+    }
+  });
+
+  it("does not read data-hreflang / data-href as hreflang / href", async () => {
+    const result = await run(`<link rel="alternate" data-hreflang="fr" data-href="${ORIGIN}/fr/">`);
+    assert.equal(present(result)?.status, "warn");
+    const mixed = await run(`<link rel="alternate" data-hreflang="de" hreflang="en" data-href="${ORIGIN}/de/" href="${pageUrl}">`);
+    assert.match(present(mixed)?.detail ?? "", /^1 hreflang alternate\(s\)/);
+    assert.equal(mixed.checks.find((c) => c.label === "Self-referencing alternate")?.status, "pass");
+  });
+
+  it("reads unquoted attributes and a rel with other tokens", async () => {
+    const body = [
+      `<link rel=alternate hreflang=x-default href=${ORIGIN}/>`,
+      `<link rel=alternate hreflang=en href=${pageUrl}>`,
+      `<LINK REL="Alternate Prefetch" HREFLANG='fr-FR' HREF='${ORIGIN}/fr/'>`,
+    ].join("\n");
+    const result = await run(body);
+    assert.equal(result.score, 100);
+    assert.match(present(result)?.detail ?? "", /^3 hreflang alternate\(s\)/);
+  });
+});
