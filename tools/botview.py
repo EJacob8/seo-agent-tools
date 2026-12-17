@@ -342,10 +342,29 @@ def parse_robots(text):
     return out
 
 
+def _with_scheme(base):
+    """Return `base` with an http(s) scheme, adding https:// if missing.
+
+    Scheme names are case-insensitive (RFC 3986 section 3.1), so
+    "HTTPS://example.com" already has one. The old
+    `base.startswith("http")` check prepended a second scheme there
+    ("https://HTTPS://example.com", a nonsense host every fetch then
+    failed on), and mistook a bare host that merely begins with
+    "http" ("httpbin.org") for a URL that already had a scheme, so
+    its fetches went out scheme-less. A protocol-relative
+    "//example.com" gets https:.
+    """
+    base = base.strip()
+    m = re.match(r"(https?)://", base, re.IGNORECASE)
+    if m:
+        return m.group(1).lower() + base[m.end(1):]
+    if base.startswith("//"):
+        return "https:" + base
+    return "https://" + base
+
+
 def audit(base):
-    base = base.rstrip("/")
-    if not base.startswith("http"):
-        base = "https://" + base
+    base = _with_scheme(base.rstrip("/"))
     checks = []  # (name, ok, detail, points, max_points)
 
     def add(name, ok, detail, pts, maxp=None):
@@ -455,8 +474,7 @@ def print_report(r):
 
 
 def view(base):
-    if not base.startswith("http"):
-        base = "https://" + base
+    base = _with_scheme(base)
     status, html = fetch(base)
     if status is None:
         print(f"could not fetch: {html}")
@@ -472,9 +490,7 @@ def view(base):
 
 def generate(base):
     """Build an llms.txt draft from the site's sitemap."""
-    if not base.startswith("http"):
-        base = "https://" + base
-    base = base.rstrip("/")
+    base = _with_scheme(base).rstrip("/")
     # collect_sitemap_urls() follows sitemap indexes (breadth-first,
     # deduplicated) instead of regexing <loc> out of /sitemap.xml — an
     # index's <loc> entries are child sitemap files, not pages (#69).
@@ -633,9 +649,7 @@ def check_page(url):
 def overview(base, max_urls=MAX_OVERVIEW_URLS):
     """Crawl a sample of the site's sitemap URLs and aggregate a
     site-wide Health Score plus the top recurring issues."""
-    if not base.startswith("http"):
-        base = "https://" + base
-    base = base.rstrip("/")
+    base = _with_scheme(base).rstrip("/")
     all_urls = collect_sitemap_urls(base)
     if not all_urls:
         return {"site": base, "error": "no sitemap found — cannot run "
