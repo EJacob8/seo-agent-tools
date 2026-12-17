@@ -418,11 +418,38 @@ export function normalizeUrl(input: string): string | null {
   try {
     const parsed = new URL(u);
     if (!/^https?:$/.test(parsed.protocol)) return null;
+    // A URL with user:password@ is refused, never fetched or returned:
+    // fetch() won't take one, and the password used to be echoed back in
+    // the result's url and finalUrl (#218).
+    if (parsed.username || parsed.password) return null;
     return parsed.toString();
   } catch {
     return null;
   }
 }
+
+/** Whether the input, read the way normalizeUrl() reads it, carries a username or password. */
+export function urlHasCredentials(input: string): boolean {
+  let u = input.trim();
+  if (!/^https?:\/\//i.test(u)) u = "https://" + u;
+  try {
+    const parsed = new URL(u);
+    return parsed.username !== "" || parsed.password !== "";
+  } catch {
+    return /^\s*(?:https?:\/\/)?[^\/?#\s]*@/i.test(input);
+  }
+}
+
+/**
+ * The input with any `user:password@` removed, so an error result can name
+ * the URL without repeating the password. Everything else is kept as typed.
+ */
+export function withoutCredentials(input: string): string {
+  return input.replace(/^(\s*(?:[a-z][a-z0-9+.-]*:\/\/)?)[^\/?#\s]*@/i, "$1");
+}
+
+const CREDENTIALS_ERROR =
+  "Remove the username and password from the URL — this checker only audits public pages, and credentials in a URL are never sent.";
 
 /* ---------------- tiny HTML helpers (no dependencies) ---------------- */
 
@@ -2337,7 +2364,8 @@ function buildProfile(label: string, page: FetchResult): PageProfile {
 async function analyzeCompetitor(url: string, page: FetchResult, url2: string): Promise<SeoToolResult> {
   const target2 = normalizeUrl(url2);
   if (!target2) {
-    return { tool: "competitor", url, finalUrl: page.finalUrl, fetchedAt: new Date().toISOString(), score: 0, checks: [], summary: "", error: "The competitor URL doesn't look valid. Enter both URLs in full." };
+    const error = urlHasCredentials(url2) ? `Competitor URL: ${CREDENTIALS_ERROR}` : "The competitor URL doesn't look valid. Enter both URLs in full.";
+    return { tool: "competitor", url, finalUrl: page.finalUrl, fetchedAt: new Date().toISOString(), score: 0, checks: [], summary: "", error };
   }
   let page2: FetchResult;
   try {
@@ -3622,7 +3650,9 @@ export async function runSeoCheck(tool: SeoToolId, input: SeoCheckInput): Promis
     const rawUrl = (input.url ?? "").trim();
     if (rawUrl) {
       const target = normalizeUrl(rawUrl);
-      if (!target) return { ...baseResult(tool, rawUrl), error: "That URL doesn't look valid — check it and try again." };
+      if (!target) {
+        return { ...baseResult(tool, withoutCredentials(rawUrl)), error: urlHasCredentials(rawUrl) ? CREDENTIALS_ERROR : "That URL doesn't look valid — check it and try again." };
+      }
       try {
         page = await fetchSafe(target);
       } catch (e) {
@@ -3638,7 +3668,10 @@ export async function runSeoCheck(tool: SeoToolId, input: SeoCheckInput): Promis
   const rawUrl = (input.url ?? "").trim();
   const target = normalizeUrl(rawUrl);
   if (!target) {
-    return { ...baseResult(tool, rawUrl), error: "That doesn't look like a valid URL. Try something like https://example.com" };
+    return {
+      ...baseResult(tool, withoutCredentials(rawUrl)),
+      error: urlHasCredentials(rawUrl) ? CREDENTIALS_ERROR : "That doesn't look like a valid URL. Try something like https://example.com",
+    };
   }
   let page: FetchResult;
   try {

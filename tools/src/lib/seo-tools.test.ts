@@ -17,10 +17,11 @@ import {
   extractMetaDescription,
   isPrivateIp,
   normalizeUrl,
+  runAnalyzer,
   runSeoCheck,
   SEO_TOOL_IDS,
 } from "./seo-tools";
-import { LINKS_HTML, ORIGIN } from "./fixtures";
+import { LINKS_HTML, makeFetchResult, ORIGIN } from "./fixtures";
 
 describe("normalizeUrl", () => {
   it("adds https:// when the scheme is missing", () => {
@@ -45,6 +46,14 @@ describe("normalizeUrl", () => {
 
   it("lowercases the scheme and host", () => {
     assert.equal(normalizeUrl("HTTPS://EXAMPLE.COM/Path"), "https://example.com/Path");
+  });
+
+  it("refuses a URL with a username or password (#218)", () => {
+    assert.equal(normalizeUrl("https://user:secret@example.com/"), null);
+    assert.equal(normalizeUrl("user:secret@example.com"), null);
+    assert.equal(normalizeUrl("https://user@example.com/"), null);
+    assert.equal(normalizeUrl("https://:secret@example.com/"), null);
+    assert.equal(normalizeUrl("https://example.com/@team/page"), "https://example.com/@team/page");
   });
 });
 
@@ -386,6 +395,37 @@ describe("runSeoCheck — input validation (no fetch)", () => {
   it("returns an error for an invalid competitor URL", async () => {
     const result = await runSeoCheck("competitor", { url: `${ORIGIN}/`, url2: "not a url" });
     assert.match(result.error ?? "", /competitor URL doesn't look valid/);
+  });
+
+  it("rejects credentials in the URL with a clear error and never echoes the password (#218)", async (t) => {
+    let fetched = 0;
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      fetched++;
+      return new Response("<html></html>");
+    }) as typeof fetch;
+    t.after(() => {
+      globalThis.fetch = original;
+    });
+    for (const [tool, input] of [
+      ["technical", { url: "https://user:secret@example.com/" }],
+      ["metatags", { url: "user:secret@example.com/page" }],
+      ["brief", { keyword: "seo audit", url: "https://user:secret@example.com/" }],
+    ] as const) {
+      const result = await runSeoCheck(tool, input);
+      assert.match(result.error ?? "", /Remove the username and password/, tool);
+      assert.doesNotMatch(JSON.stringify(result), /secret|user:/, tool);
+    }
+    const technical = await runSeoCheck("technical", { url: "https://user:secret@example.com/path" });
+    assert.equal(technical.url, "https://example.com/path");
+    assert.equal(fetched, 0);
+  });
+
+  it("rejects credentials in the competitor URL without echoing them (#218)", async () => {
+    const page = makeFetchResult("<html><head><title>T</title></head><body></body></html>");
+    const result = await runAnalyzer("competitor", page, { url: `${ORIGIN}/`, url2: "https://user:secret@example.org/" });
+    assert.match(result.error ?? "", /^Competitor URL: Remove the username and password/);
+    assert.doesNotMatch(JSON.stringify(result), /secret/);
   });
 });
 
