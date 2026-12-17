@@ -532,4 +532,18 @@ describe("keywordIntentSignals", () => {
   it("returns an empty list when nothing matches", () => {
     assert.deepEqual(keywordIntentSignals("plumber"), []);
   });
+
+  it("finds signal words next to punctuation and hyphens (#249)", () => {
+    assert.deepEqual(keywordIntentSignals("best seo tools,"), [{ intent: "commercial", words: ["best"] }]);
+    assert.deepEqual(keywordIntentSignals("(best) seo tools"), [{ intent: "commercial", words: ["best"] }]);
+    assert.deepEqual(keywordIntentSignals("buy shoes?"), [{ intent: "transactional", words: ["buy"] }]);
+    assert.deepEqual(keywordIntentSignals("plumber near-me"), [{ intent: "transactional", words: ["near me"] }]);
+    assert.deepEqual(keywordIntentSignals("gmail sign-in"), [{ intent: "navigational", words: ["sign in"] }]);
+    assert.equal(classifyKeywordIntent("buy shoes?"), "transactional");
+  });
+
+  it("still matches whole words only", () => {
+    assert.deepEqual(keywordIntentSignals("bestseller list"), []);
+    assert.deepEqual(keywordIntentSignals("apple"), []);
+  });
 });
