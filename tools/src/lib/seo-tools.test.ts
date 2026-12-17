@@ -179,6 +179,21 @@ describe("collectLinks", () => {
     assert.equal(external[0].anchor, "Example A");
   });
 
+  it("names image, aria-labelled and titled links instead of '(no anchor text)' (#244)", () => {
+    const html = `<a href="/pricing"><img src="p.png" alt="Pricing plans"></a>
+      <a href="/about" aria-label="About us"><svg viewBox="0 0 1 1"><path d="M0 0"/></svg></a>
+      <a href="/help" title="Help centre"><i class="icon-help"></i></a>
+      <a href="/team" aria-label="Team page"><img src="t.png" alt="Our team"></a>
+      <a href="/docs" aria-label="Docs link">Documentation</a>
+      <a href="/both"><img src="a.png" alt="First"><img src="b.png" alt=""><img src="c.png" alt="Second"></a>
+      <a href="/empty"><img src="e.png" alt=""></a>
+      <a href="/blank" aria-label="  "></a>`;
+    assert.deepEqual(
+      collectLinks(html, `${ORIGIN}/`).map((l) => l.anchor),
+      ["Pricing plans", "About us", "Help centre", "Our team", "Documentation", "First Second", "(no anchor text)", "(no anchor text)"],
+    );
+  });
+
   it("skips fragments, mailto/tel/javascript and malformed hrefs", () => {
     const html = `<a href="#top">Top</a>
       <a href="mailto:a@example.com">Mail</a>
@@ -193,11 +208,12 @@ describe("collectLinks", () => {
     );
   });
 
-  it("marks image-only links as having no anchor text", () => {
-    const html = `<a href="https://example.org/"><img src="/x.png" alt="X"></a>`;
+  it("uses an image-only link's alt as its anchor text, and marks it empty without one (#244)", () => {
+    const html = `<a href="https://example.org/"><img src="/x.png" alt="X"></a><a href="https://example.org/y"><img src="/y.png"></a>`;
     const links = collectLinks(html, `${ORIGIN}/`);
-    assert.equal(links.length, 1);
-    assert.equal(links[0].anchor, "(no anchor text)");
+    assert.equal(links.length, 2);
+    assert.equal(links[0].anchor, "X");
+    assert.equal(links[1].anchor, "(no anchor text)");
   });
 
   it("keeps a link when a quoted attribute value contains >", () => {
