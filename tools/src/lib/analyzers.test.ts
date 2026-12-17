@@ -1162,6 +1162,26 @@ describe("ai-readiness: robots.txt that cannot be read (#210)", () => {
 });
 
 describe("competitor analyzer", () => {
+  for (const [ours, theirs, status, verdict] of [
+    [50, 200, "pass", "you're ahead"],
+    [200, 50, "fail", "competitor is ahead"],
+    [30, 60, "pass", "tied"],
+    [25, 65, "pass", "tied"],
+    [28, 70, "pass", "you're ahead"],
+    [61, 60, "warn", "competitor is ahead"],
+    [0, 200, "fail", "competitor is ahead"],
+  ] as const) {
+    it(`compares titles of ${ours} and ${theirs} characters against the target range`, async (t) => {
+      const html = (n: number) => n ? `<title>${"x".repeat(n)}</title>` : "<p>No title</p>";
+      const url2 = "https://example.org/";
+      t.after(installFetchStub({ [url2]: { status: 200, body: html(theirs) } }));
+      const result = await runAnalyzer("competitor", makeFetchResult(html(ours)), { url: `${ORIGIN}/`, url2 });
+      const row = result.checks.find((c) => c.label === "Title length");
+      assert.equal(row?.status, status);
+      assert.equal(row?.detail, `You: ${ours} chars · Competitor: ${theirs} chars (aim for 30–60) — ${verdict}.`);
+    });
+  }
+
 
   it("counts unique schema types from arrays and strings, not malformed JSON-LD", async (t) => {
     const restore = installFetchStub(
