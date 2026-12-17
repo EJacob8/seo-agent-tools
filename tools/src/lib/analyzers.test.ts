@@ -1291,6 +1291,28 @@ ${codes.map((c) => `<link rel="alternate" hreflang="${c}" href="https://example.
   });
 });
 
+describe("metatags: favicon (#222)", () => {
+  const favicon = async (head: string) => {
+    const result = await runAnalyzer("metatags", makeFetchResult(`<html><head><title>T</title>${head}</head><body><h1>Hi</h1></body></html>`));
+    return { status: checkStatus(result, "Favicon"), value: result.items?.find((i) => i.label === "Favicon")?.value };
+  };
+
+  it("does not count a commented-out or <template> icon link", async () => {
+    assert.deepEqual(await favicon(`<!-- <link rel="icon" href="/old.ico"> -->`), { status: "warn", value: "— missing —" });
+    assert.deepEqual(await favicon(`<template><link rel="icon" href="/t.ico"></template>`), { status: "warn", value: "— missing —" });
+  });
+
+  it("does not take mask-icon or apple-touch-icon alone for a favicon", async () => {
+    assert.equal((await favicon(`<link rel="mask-icon" href="/mask.svg" color="#000">`)).status, "warn");
+    assert.equal((await favicon(`<link rel="apple-touch-icon" href="/apple.png">`)).status, "warn");
+  });
+
+  it("finds icon and shortcut icon in any case, after the other icon links, and skips an empty href", async () => {
+    assert.deepEqual(await favicon(`<link rel="apple-touch-icon" href="/apple.png"><link rel="Shortcut Icon" href="/favicon.ico">`), { status: "pass", value: "/favicon.ico" });
+    assert.deepEqual(await favicon(`<link rel="icon" href=""><link rel="icon" type="image/svg+xml" href="/icon.svg">`), { status: "pass", value: "/icon.svg" });
+  });
+});
+
 describe("headings analyzer", () => {
   it("scores 100 for a clean H1 -> H2 hierarchy with no skips or empty tags", async () => {
     const result = await runAnalyzer("headings", makeFetchResult(GOOD_HTML));

@@ -610,10 +610,18 @@ function getCanonical(html: string): string | null {
   return getCanonicals(html)[0] ?? null;
 }
 
+/**
+ * The favicon href: the first rendered `<link>` whose rel has the token
+ * `icon` (which covers `shortcut icon`) and a non-empty href. A substring
+ * test let `mask-icon` (Safari's monochrome pinned-tab SVG) or
+ * `apple-touch-icon` alone stand in for a favicon, and the raw-HTML scan
+ * counted a commented-out or `<template>` link (#222).
+ */
 function getFavicon(html: string): string | null {
-  for (const tag of allTags(html, "link")) {
-    const rel = attr(tag, "rel");
-    if (rel && /icon/i.test(rel)) return attr(tag, "href");
+  for (const tag of allTags(stripNonRenderedBlocks(html), "link")) {
+    const rel = (attr(tag, "rel") ?? "").toLowerCase().split(/\s+/);
+    const href = (attr(tag, "href") ?? "").trim();
+    if (rel.includes("icon") && href) return href;
   }
   return null;
 }
