@@ -141,7 +141,7 @@ commands work there.
 `tools/package.json` pins Next.js + React (the versions the code's App Router
 usage needs) and `tools/tsconfig.json` wires up the `@/*` path alias the
 pages import through. The test suite covers the analyzer library in
-`tools/src/lib` — 246 tests (`analyzers.test.ts`, `robots-rfc9309.test.ts`,
+`tools/src/lib` — 250 tests (`analyzers.test.ts`, `robots-rfc9309.test.ts`,
 `seo-tools.test.ts`, `new-tools.test.ts`, `hreflang.test.ts`), all passing. CI (`.github/workflows/ci.yml`) runs the
 same typecheck and tests on every push to `main` and every pull request, plus
 a BotView smoke test (`python3 tools/botview.py audit https://example.com

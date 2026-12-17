@@ -484,12 +484,27 @@ function getMeta(html: string, key: string, byProperty = false): string | null {
   return null;
 }
 
-function getCanonical(html: string): string | null {
+/**
+ * Every canonical href declared on the page, in document order, with
+ * empty/whitespace-only hrefs dropped: an empty canonical is not a
+ * canonical, and letting the first (empty) tag win hides a valid one
+ * declared after it. Duplicates are kept so callers can count tags;
+ * use a Set for the distinct values.
+ */
+function getCanonicals(html: string): string[] {
+  const hrefs: string[] = [];
   for (const tag of allTags(stripNonRenderedBlocks(html), "link")) {
     const rel = attr(tag, "rel");
-    if (rel && rel.toLowerCase().split(/\s+/).includes("canonical")) return attr(tag, "href");
+    if (rel && rel.toLowerCase().split(/\s+/).includes("canonical")) {
+      const href = attr(tag, "href")?.trim();
+      if (href) hrefs.push(href);
+    }
   }
-  return null;
+  return hrefs;
+}
+
+function getCanonical(html: string): string | null {
+  return getCanonicals(html)[0] ?? null;
 }
 
 function getFavicon(html: string): string | null {
@@ -882,9 +897,19 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
   checks.push(
     mk("Meta description", desc ? "pass" : "fail", desc ? "A meta description is present." : "No meta description found.", 2),
   );
-  const canonical = getCanonical(html);
+  const canonicals = getCanonicals(html);
+  const distinctCanonicals = [...new Set(canonicals)];
+  const canonical = distinctCanonicals[0] ?? null;
   checks.push(
-    mk("Canonical URL", canonical ? "pass" : "warn", canonical ? `Canonical: ${canonical}` : "No canonical link tag — search engines will guess the preferred URL."),
+    mk(
+      "Canonical URL",
+      canonical && distinctCanonicals.length === 1 ? "pass" : "warn",
+      !canonical
+        ? "No canonical link tag — search engines will guess the preferred URL."
+        : distinctCanonicals.length > 1
+          ? `${canonicals.length} canonical link tags declare ${distinctCanonicals.length} different URLs (${distinctCanonicals.join(", ")}) — search engines may ignore conflicting canonicals entirely. Keep exactly one.`
+          : `Canonical: ${canonical}`,
+    ),
   );
   // Canonical target (competitor study): presence alone proves
   // nothing — a canonical pointing at a 404 or a noindexed page
@@ -1470,7 +1495,22 @@ async function analyzeMetaTags(url: string, page: FetchResult): Promise<SeoToolR
   };
   add("Title tag", getTitle(html), 2);
   add("Meta description", getMeta(html, "description"), 2);
-  add("Canonical URL", getCanonical(html), 1, "warn");
+  const canonicals = getCanonicals(html);
+  const distinctCanonicals = [...new Set(canonicals)];
+  if (distinctCanonicals.length > 1) {
+    // Conflicting canonicals: search engines may ignore all of them,
+    // so this warns instead of passing on the first tag alone.
+    checks.push(
+      mk(
+        "Canonical URL",
+        "warn",
+        `${canonicals.length} canonical link tags declare ${distinctCanonicals.length} different URLs (${distinctCanonicals.join(", ")}) — keep exactly one.`,
+      ),
+    );
+    items.push({ label: "Canonical URL", value: distinctCanonicals.join(", "), status: "warn" });
+  } else {
+    add("Canonical URL", distinctCanonicals[0] ?? null, 1, "warn");
+  }
   add("Open Graph title", getMeta(html, "og:title", true));
   add("Open Graph description", getMeta(html, "og:description", true));
   add("Open Graph image", getMeta(html, "og:image", true), 1, "warn");
