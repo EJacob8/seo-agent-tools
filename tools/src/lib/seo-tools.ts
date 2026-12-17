@@ -1768,12 +1768,16 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
       `${lazy.length} of ${images.length} images use loading="lazy". Below-the-fold images should be lazy; the hero image should not.`,
     ),
   );
-  const modern = images.filter((i) => i.format === "webp" || i.format === "avif");
+  // SVG counts as optimal: a vector file is resolution-independent and
+  // usually smaller than any raster, so converting it to WebP is never the
+  // advice. An icon- or illustration-only page used to fail here (#239).
+  const modern = images.filter((i) => i.format === "webp" || i.format === "avif" || i.format === "svg");
+  const vectors = modern.filter((i) => i.format === "svg").length;
   checks.push(
     mk(
       "Modern formats (WebP/AVIF)",
       modern.length === images.length ? "pass" : modern.length > 0 ? "warn" : "fail",
-      `${modern.length} of ${images.length} images use WebP or AVIF. Legacy JPEG/PNG files are typically 25–50% heavier.`,
+      `${modern.length} of ${images.length} images use WebP or AVIF${vectors > 0 ? ` or are SVG vectors (${vectors})` : ""}. Legacy JPEG/PNG files are typically 25–50% heavier.`,
     ),
   );
   // Fetch the actual files (competitor study, 2026-11-30): the audit
