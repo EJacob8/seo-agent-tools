@@ -877,6 +877,46 @@ describe("local analyzer", () => {
   });
 });
 
+describe("sitemap: format check (#235)", () => {
+  const run = async (route: StubRoute) => {
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/sitemap.xml`]: route }));
+    try {
+      return await runSeoCheck("sitemap", { url: `${ORIGIN}/` });
+    } finally {
+      restore();
+    }
+  };
+  const detail = (result: { checks: { label: string; detail: string }[] }, label: string) => result.checks.find((c) => c.label === label)?.detail ?? "";
+
+  it("fails an HTML soft-404 served with 200 at /sitemap.xml", async () => {
+    const result = await run({ status: 200, body: GOOD_HTML, headers: { "content-type": "text/html; charset=utf-8" } });
+    assert.equal(checkStatus(result, "Sitemap exists"), "pass");
+    assert.equal(checkStatus(result, "Sitemap format"), "fail");
+    assert.match(detail(result, "Sitemap format"), /answers with an HTML page \(Content-Type: text\/html\), not sitemap XML/);
+    assert.match(result.summary, /does not serve sitemap XML \(it is an HTML page\)/);
+  });
+
+  it("recognises HTML by its markup when the content type doesn't say so", async () => {
+    // A stubbed string body is sent as text/plain.
+    const result = await run({ status: 200, body: "\uFEFF<!-- shell --><!DOCTYPE html><html><body><div id=app></div></body></html>" });
+    assert.equal(checkStatus(result, "Sitemap format"), "fail");
+    assert.match(detail(result, "Sitemap format"), /answers with an HTML page \(Content-Type: text\/plain\), not sitemap XML/);
+  });
+
+  it("fails other non-sitemap bodies too", async () => {
+    const result = await run({ status: 200, body: `{"error":"not found"}`, headers: { "content-type": "application/json" } });
+    assert.equal(checkStatus(result, "Sitemap format"), "fail");
+    assert.match(detail(result, "Sitemap format"), /has no <urlset> or <sitemapindex> element/);
+  });
+
+  it("still passes a urlset or a sitemap index, whatever the content type", async () => {
+    for (const body of [SITEMAP_XML, SITEMAP_NS_XML, SITEMAP_INDEX_XML]) {
+      const result = await run({ status: 200, body, headers: { "content-type": "text/html" } });
+      assert.equal(checkStatus(result, "Sitemap format"), "pass");
+    }
+  });
+});
+
 describe("backlinks analyzer", () => {
   it("scores 100 for a healthy outgoing profile", async (t) => {
     const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: LINKS_HTML } }));

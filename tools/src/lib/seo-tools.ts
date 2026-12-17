@@ -1499,8 +1499,25 @@ async function analyzeSitemap(url: string, page: FetchResult): Promise<SeoToolRe
   }
   const xml = sitemapRes.body;
   const isIndex = /<(?:[\w.-]+:)?sitemapindex(?:\s|>|\/)/i.test(xml);
+  // The format check used to pass unconditionally, so a host serving its
+  // HTML shell with 200 at /sitemap.xml passed it as "a standard URL
+  // sitemap" (#235). A sitemap is XML with a <urlset> or <sitemapindex>.
+  const isUrlset = /<(?:[\w.-]+:)?urlset(?:\s|>|\/)/i.test(xml);
+  const validFormat = isIndex || isUrlset;
+  const contentType = (sitemapRes.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  const isHtml = /^\s*(?:<!--[\s\S]*?-->\s*)*(?:<!doctype\s+html\b|<html\b)/i.test(xml.replace(/^\uFEFF/, "")) || contentType === "text/html";
   checks.push(
-    mk("Sitemap format", "pass", isIndex ? "This is a sitemap index that points to child sitemaps." : "This is a standard URL sitemap (urlset)."),
+    mk(
+      "Sitemap format",
+      validFormat ? "pass" : "fail",
+      isIndex
+        ? "This is a sitemap index that points to child sitemaps."
+        : isUrlset
+          ? "This is a standard URL sitemap (urlset)."
+          : isHtml
+            ? `${sitemapUrl} answers with an HTML page${contentType ? ` (Content-Type: ${contentType})` : ""}, not sitemap XML — search engines cannot read any URLs from it.`
+            : `${sitemapUrl} has no <urlset> or <sitemapindex> element, so it is not sitemap XML — search engines cannot read any URLs from it.`,
+    ),
   );
   let urls: string[] = [];
   let childCount = 0;
@@ -1558,7 +1575,9 @@ async function analyzeSitemap(url: string, page: FetchResult): Promise<SeoToolRe
     url,
     page,
     checks,
-    `Sitemap lists ${urls.length.toLocaleString()} URLs.${okCount < sample.length ? " Some sampled URLs are not live — prune them." : " Sampled URLs are all live."}`,
+    !validFormat
+      ? `${sitemapUrl} does not serve sitemap XML${isHtml ? " (it is an HTML page)" : ""} — replace it with a <urlset> or <sitemapindex> file.`
+      : `Sitemap lists ${urls.length.toLocaleString()} URLs.${okCount < sample.length ? " Some sampled URLs are not live — prune them." : " Sampled URLs are all live."}`,
     { items: sampleItems },
   );
 }
