@@ -690,7 +690,7 @@ describe("meta-tags analyzer", () => {
 });
 
 describe("images analyzer", () => {
-  it("scores 79: one missing alt, one without dimensions, half modern, files healthy", async (t) => {
+  it("scores 75: one missing alt, one without dimensions, lazy hero, half modern, files healthy", async (t) => {
     const restore = installFetchStub(
       goodPageRoutes({
         [`${ORIGIN}/`]: { status: 200, body: IMAGES_HTML },
@@ -702,11 +702,12 @@ describe("images analyzer", () => {
     );
     t.after(restore);
     const result = await runSeoCheck("images", { url: `${ORIGIN}/` });
-    assert.equal(result.score, 79);
+    assert.equal(result.score, 75);
     assert.equal(checkStatus(result, "Images found"), "pass");
     assert.equal(checkStatus(result, "Alt text coverage"), "warn");
     assert.equal(checkStatus(result, "Width & height attributes"), "warn");
-    assert.equal(checkStatus(result, "Lazy loading"), "pass");
+    // The fixture's first image ("Hero image") is lazy (#240).
+    assert.equal(checkStatus(result, "Lazy loading"), "warn");
     assert.equal(checkStatus(result, "Modern formats (WebP/AVIF)"), "warn");
     assert.equal(checkStatus(result, "Image files reachable"), "pass");
     assert.equal(checkStatus(result, "Image file weight"), "pass");
@@ -816,6 +817,40 @@ const ARRAY_TYPE_HTML = `
   </script>
   <script type="application/ld+json">{"@type":"Organization",}</script>
 `;
+
+describe("images: lazy loading by position (#240)", () => {
+  const lazyCheck = async (imgs: string[]) => {
+    const restore = installFetchStub({});
+    try {
+      const html = `<html><head><title>T</title></head><body><h1>Hi</h1>${imgs.join("")}</body></html>`;
+      return (await runAnalyzer("images", makeFetchResult(html))).checks.find((c) => c.label === "Lazy loading");
+    } finally {
+      restore();
+    }
+  };
+  const img = (n: number, lazy: boolean) => `<img src="/i${n}.webp" alt="x" width="10" height="10"${lazy ? ' loading="lazy"' : ""}>`;
+
+  it("warns when every image, the hero included, is lazy", async () => {
+    const check = await lazyCheck(Array.from({ length: 10 }, (_, n) => img(n, true)));
+    assert.equal(check?.status, "warn");
+    assert.match(check?.detail ?? "", /^10 of 10 images use loading="lazy"\. The first image \(https:\/\/example\.com\/i0\.webp\), most likely the hero, is lazy too/);
+    assert.match(check?.detail ?? "", /fetchpriority="high"/);
+  });
+
+  it("passes an eager hero with lazy images below it", async () => {
+    const check = await lazyCheck([img(0, false), img(1, true), img(2, true)]);
+    assert.equal(check?.status, "pass");
+    assert.match(check?.detail ?? "", /first image loads eagerly and images further down are lazy/);
+  });
+
+  it("passes a single eager image, and still warns when nothing is lazy", async () => {
+    assert.equal((await lazyCheck([img(0, false)]))?.status, "pass");
+    assert.equal((await lazyCheck([img(0, true)]))?.status, "warn");
+    const none = await lazyCheck([img(0, false), img(1, false), img(2, false)]);
+    assert.equal(none?.status, "warn");
+    assert.match(none?.detail ?? "", /^0 of 3 images use loading="lazy"\. Below-the-fold images should be lazy/);
+  });
+});
 
 describe("local analyzer", () => {
 

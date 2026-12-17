@@ -2000,12 +2000,26 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
       2,
     ),
   );
+  // Judge lazy loading by position, not by "any image is lazy" (#240): the
+  // first image is the likely hero / LCP element and should load eagerly,
+  // while the images after it are the below-the-fold ones that should be
+  // lazy. A page that lazy-loads its hero used to pass like a tuned one.
   const lazy = images.filter((i) => i.lazy);
+  const heroLazy = images[0].lazy;
+  const lazyBelow = images.slice(1).filter((i) => i.lazy).length;
   checks.push(
     mk(
       "Lazy loading",
-      lazy.length > 0 ? "pass" : "warn",
-      `${lazy.length} of ${images.length} images use loading="lazy". Below-the-fold images should be lazy; the hero image should not.`,
+      heroLazy ? "warn" : images.length === 1 || lazyBelow > 0 ? "pass" : "warn",
+      `${lazy.length} of ${images.length} images use loading="lazy". ${
+        heroLazy
+          ? `The first image (${images[0].src || "no src"}), most likely the hero, is lazy too — lazy-loading the LCP image delays it; load it eagerly, ideally with fetchpriority="high".`
+          : images.length === 1
+            ? "The only image loads eagerly, which is right for a hero."
+            : lazyBelow > 0
+              ? "The first image loads eagerly and images further down are lazy."
+              : "Below-the-fold images should be lazy; the hero image should not."
+      }`,
     ),
   );
   // SVG counts as optimal: a vector file is resolution-independent and
