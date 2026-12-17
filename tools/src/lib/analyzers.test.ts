@@ -695,6 +695,47 @@ describe("internal analyzer", () => {
   });
 });
 
+describe("ai-readiness: what counts as an llms.txt (#211)", () => {
+  const run = async (llms: StubRoute) => {
+    const routes = goodPageRoutes({ [`${ORIGIN}/robots.txt`]: { status: 200, body: ROBOTS_OPEN_TXT }, [`${ORIGIN}/llms.txt`]: llms });
+    const restore = installFetchStub(routes);
+    try {
+      return await runSeoCheck("ai-readiness", { url: `${ORIGIN}/` });
+    } finally {
+      restore();
+    }
+  };
+  const detail = (result: { checks: { label: string; detail: string }[] }, label: string) => result.checks.find((c) => c.label === label)?.detail ?? "";
+
+  it("fails an HTML shell served with 200, however many URLs it holds", async () => {
+    const shell = `<!doctype html><html><head><link rel="stylesheet" href="https://cdn.example.com/a.css"><script src="https://cdn.example.com/b.js"></script><script src="https://cdn.example.com/c.js"></script></head><body><div id="root"></div></body></html>`;
+    const result = await run({ status: 200, body: shell });
+    assert.equal(checkStatus(result, "llms.txt present"), "fail");
+    assert.match(detail(result, "llms.txt present"), /answers HTTP 200 but is not an llms\.txt: it is an HTML page/);
+    assert.equal(checkStatus(result, "llms.txt links to key pages"), undefined);
+    assert.doesNotMatch(result.summary, /well set up/);
+  });
+
+  it("fails plain text with no markdown heading", async () => {
+    const result = await run({ status: 200, body: "User-agent: *\nhttps://example.com/a https://example.com/b https://example.com/c\n" });
+    assert.equal(checkStatus(result, "llms.txt present"), "fail");
+    assert.match(detail(result, "llms.txt present"), /does not open with a markdown “# Title” heading/);
+  });
+
+  it("counts markdown links, not bare URLs", async () => {
+    const result = await run({ status: 200, body: "# Site\n\nSee https://example.com/a, https://example.com/b and https://example.com/c.\n\n- [Guide](https://example.com/guide)\n" });
+    assert.equal(checkStatus(result, "llms.txt present"), "pass");
+    assert.equal(checkStatus(result, "llms.txt links to key pages"), "warn");
+    assert.match(detail(result, "llms.txt links to key pages"), /contains 1 link\(s\)/);
+  });
+
+  it("accepts a BOM and leading blank lines before the heading", async () => {
+    const result = await run({ status: 200, body: "\uFEFF\n\n" + LLMS_TXT });
+    assert.equal(checkStatus(result, "llms.txt present"), "pass");
+    assert.equal(checkStatus(result, "llms.txt links to key pages"), "pass");
+  });
+});
+
 describe("ai-readiness analyzer", () => {
   it("scores 100 with llms.txt, open AI crawlers and rich content", async (t) => {
     const restore = installFetchStub(
