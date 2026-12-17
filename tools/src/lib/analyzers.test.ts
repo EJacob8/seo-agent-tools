@@ -449,6 +449,31 @@ describe("sitemap analyzer", () => {
     assert.match(result.summary, /2 URLs/);
   });
 
+  it("tries each robots.txt-declared sitemap until one answers (#236)", async (t) => {
+    // First declared sitemap is dead, second is healthy but declared with
+    // a relative value — the healthy one must be used.
+    const restore = installFetchStub(
+      goodPageRoutes({
+        [`${ORIGIN}/sitemap.xml`]: { status: 404, body: "" },
+        [`${ORIGIN}/robots.txt`]: {
+          status: 200,
+          body: `User-Agent: *\nDisallow:\nSitemap: ${ORIGIN}/old.xml\nSitemap: /main.xml\n`,
+        },
+        [`${ORIGIN}/old.xml`]: { status: 404, body: "" },
+        [`${ORIGIN}/main.xml`]: { status: 200, body: SITEMAP_XML },
+      }),
+    );
+    t.after(restore);
+    const result = await runSeoCheck("sitemap", { url: `${ORIGIN}/` });
+    assert.equal(result.score, 100);
+    assert.equal(checkStatus(result, "Sitemap exists"), "pass");
+    assert.match(
+      result.checks.find((c) => c.label === "Sitemap exists")?.detail ?? "",
+      new RegExp(`Sitemap found at ${ORIGIN}/main\\.xml\\.`),
+    );
+    assert.equal(checkStatus(result, "URL count"), "pass");
+  });
+
   it("reads gzipped child sitemaps of a sitemap index", async (t) => {
     const index = `<?xml version="1.0" encoding="UTF-8"?>
 <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">

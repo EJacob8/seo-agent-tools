@@ -1476,13 +1476,31 @@ async function analyzeSitemap(url: string, page: FetchResult): Promise<SeoToolRe
   const checks: WCheck[] = [];
   let sitemapRes = await fetchSafeOrNull(origin + "/sitemap.xml");
   let sitemapUrl = origin + "/sitemap.xml";
+  let declaredTried = 0;
   if (!sitemapRes || sitemapRes.status !== 200) {
-    // Fall back to a Sitemap: line in robots.txt.
+    // Fall back to the Sitemap: lines in robots.txt, trying each declared
+    // sitemap in order until one answers 200 — a stale first declaration
+    // must not hide a healthy second one (#236). Relative values resolve
+    // against the origin, as a crawler would resolve them.
     const robotsRes = await fetchSafeOrNull(origin + "/robots.txt", 256 * 1024);
     const declared = robotsRes && robotsRes.status === 200 ? parseRobotsFull(robotsRes.body).sitemaps : [];
-    if (declared.length > 0) {
-      sitemapUrl = declared[0];
-      sitemapRes = await fetchSafeOrNull(declared[0]);
+    const seen = new Set<string>();
+    for (const value of declared) {
+      let candidate: string;
+      try {
+        candidate = new URL(value, origin + "/").href;
+      } catch {
+        continue;
+      }
+      if (seen.has(candidate)) continue;
+      seen.add(candidate);
+      declaredTried++;
+      const res = await fetchSafeOrNull(candidate);
+      if (res && res.status === 200) {
+        sitemapUrl = candidate;
+        sitemapRes = res;
+        break;
+      }
     }
   }
   const found = !!sitemapRes && sitemapRes.status === 200;
@@ -1490,7 +1508,11 @@ async function analyzeSitemap(url: string, page: FetchResult): Promise<SeoToolRe
     mk(
       "Sitemap exists",
       found ? "pass" : "fail",
-      found ? `Sitemap found at ${sitemapUrl}.` : `No sitemap at ${origin}/sitemap.xml and none declared in robots.txt.`,
+      found
+        ? `Sitemap found at ${sitemapUrl}.`
+        : declaredTried > 0
+          ? `No sitemap at ${origin}/sitemap.xml, and none of the ${declaredTried} sitemap(s) declared in robots.txt could be fetched.`
+          : `No sitemap at ${origin}/sitemap.xml and none declared in robots.txt.`,
       3,
     ),
   );
