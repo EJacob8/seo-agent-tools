@@ -213,6 +213,30 @@ describe("schema analyzer", () => {
     }
   });
 
+  it("treats a null, false, blank or empty required field as missing (#230)", async () => {
+    const cases: [string, string, string][] = [
+      [`{"@type":"Article","headline":null}`, "Article", "headline"],
+      [`{"@type":"Article","headline":"   "}`, "Article", "headline"],
+      [`{"@type":"Organization","name":false}`, "Organization", "name"],
+      [`{"@type":"Product","name":"Kettle","offers":[]}`, "Product", "offers"],
+      [`{"@type":"Product","name":"Kettle","offers":{}}`, "Product", "offers"],
+      [`{"@type":"FAQPage","mainEntity":[]}`, "FAQPage", "mainEntity"],
+    ];
+    for (const [json, type, field] of cases) {
+      const body = `<html><head><title>t</title><script type="application/ld+json">${json}</script></head><body><h1>t</h1></body></html>`;
+      const result = await runAnalyzer("schema", makeFetchResult(body));
+      assert.equal(checkStatus(result, `${type} required fields`), "warn", json);
+      assert.match(result.checks.find((c) => c.label === `${type} required fields`)?.detail ?? "", new RegExp(`: ${field}\\.$`), json);
+    }
+  });
+
+  it("still passes required fields that hold a value, including 0 (#230)", async () => {
+    const body = `<html><head><title>t</title><script type="application/ld+json">[{"@type":"Article","headline":"Hi"},{"@type":"Product","name":0,"offers":{"price":"1","priceCurrency":"USD"}}]</script></head><body><h1>t</h1></body></html>`;
+    const result = await runAnalyzer("schema", makeFetchResult(body));
+    assert.equal(checkStatus(result, "Article required fields"), "pass");
+    assert.equal(checkStatus(result, "Product required fields"), "pass");
+  });
+
   it("ignores non-JSON-LD scripts and still counts invalid JSON in a recognised block", async (t) => {
     const body = `<!doctype html><html><head><title>Schema test page</title></head><body>
 <script type="application/json">{"@type":"Article"}</script>
