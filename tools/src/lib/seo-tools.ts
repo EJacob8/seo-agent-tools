@@ -1850,6 +1850,26 @@ export interface LinkInfo {
   domain: string;
 }
 
+/**
+ * A link's anchor text: its text, or when it has none, the alt text of the
+ * images inside it (what Google reads as an image link's anchor), then its
+ * aria-label, then its title. Only the text used to count, so a labelled
+ * image or icon link was reported as "(no anchor text)" (#244).
+ */
+function linkAnchorText(tag: string, inner: string): string {
+  const text = stripTags(inner);
+  if (text) return text;
+  const alts = (inner.match(/<img\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi) ?? [])
+    .map((img) => (attr(img, "alt") ?? "").trim())
+    .filter(Boolean);
+  if (alts.length > 0) return stripTags(alts.join(" "));
+  for (const name of ["aria-label", "title"]) {
+    const value = stripTags(attr(tag, name) ?? "");
+    if (value) return value;
+  }
+  return "(no anchor text)";
+}
+
 export function collectLinks(html: string, finalUrl: string): LinkInfo[] {
   const out: LinkInfo[] = [];
   const origin = new URL(finalUrl).origin;
@@ -1869,7 +1889,7 @@ export function collectLinks(html: string, finalUrl: string): LinkInfo[] {
     if (!/^https?:$/.test(u.protocol)) continue;
     out.push({
       href: u.toString(),
-      anchor: stripTags(m[2]) || "(no anchor text)",
+      anchor: linkAnchorText(tag, m[2]),
       rel: (attr(tag, "rel") ?? "").toLowerCase(),
       internal: u.origin === origin,
       domain: u.hostname.replace(/^www\./, ""),

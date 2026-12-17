@@ -661,6 +661,24 @@ describe("backlinks analyzer", () => {
   });
 });
 
+describe("backlinks: labelled image and icon links have anchor text (#244)", () => {
+  it("passes 'Anchor text quality' when every external link has alt, aria-label or title", async () => {
+    const html = `<html><head><title>T</title></head><body><h1>Hi</h1>
+<a href="https://example.org/a"><img src="a.png" alt="Partner A"></a>
+<a href="https://example.net/b" aria-label="Partner B"><svg><path d="M0 0"/></svg></a>
+<a href="https://example.com.au/c" title="Partner C"><span class="logo"></span></a>
+</body></html>`;
+    const result = await runAnalyzer("backlinks", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Anchor text quality"), "pass");
+  });
+
+  it("still warns on an image link with empty alt and no other label", async () => {
+    const html = `<html><head><title>T</title></head><body><h1>Hi</h1><a href="https://example.org/a"><img src="a.png" alt=""></a></body></html>`;
+    const result = await runAnalyzer("backlinks", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Anchor text quality"), "warn");
+  });
+});
+
 describe("internal analyzer", () => {
   it("scores 100 when internal targets are live and anchors descriptive", async (t) => {
     const extra: Record<string, StubRoute> = {
