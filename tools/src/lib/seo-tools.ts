@@ -1656,30 +1656,43 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
   }
   const robotsText = robotsRes && robotsRes.status === 200 ? robotsRes.body : null;
   const parsed = robotsText ? parseRobotsFull(robotsText) : null;
+  // Only a 4xx answer (404, 410…) means "no robots.txt, everything allowed".
+  // No response or a 5xx leaves the rules unknown, and RFC 9309 section
+  // 2.3.1.4 has crawlers treat a 5xx robots.txt as a complete disallow, so
+  // neither may pass as "allowed by default" (#210; BotView already fails
+  // a robots.txt fetch that got no response).
+  const robotsUnverified = !parsed && (!robotsRes || robotsRes.status >= 500);
+  const robotsUnverifiedDetail = !robotsRes
+    ? `${origin}/robots.txt did not answer, so whether AI crawlers are allowed could not be verified.`
+    : `${origin}/robots.txt answered HTTP ${robotsRes.status}. Under RFC 9309 crawlers treat a 5xx robots.txt as disallowing the whole site until it recovers, so AI crawlers may be locked out.`;
   const blockedSearch = parsed ? AI_SEARCH_BOTS.filter((b) => robotsBlocks(parsed, b, "/")) : [];
   const blockedTraining = parsed ? AI_TRAINING_BOTS.filter((b) => robotsBlocks(parsed, b, "/")) : [];
   const blockedBots = [...blockedSearch, ...blockedTraining];
   checks.push(
     mk(
       "AI search bots allowed",
-      !parsed ? "pass" : blockedSearch.length === 0 ? "pass" : "fail",
-      !parsed
-        ? "No robots.txt — AI search bots are allowed by default."
-        : blockedSearch.length === 0
-          ? `${AI_SEARCH_BOTS.join(", ")} can all read this site — these are the crawlers that fetch pages to cite in ChatGPT, Claude and Perplexity answers.`
-          : `Blocked AI search crawlers: ${blockedSearch.join(", ")}. These fetch pages to cite in AI answers — blocked engines cannot cite you at all.`,
+      robotsUnverified ? (robotsRes ? "fail" : "warn") : !parsed ? "pass" : blockedSearch.length === 0 ? "pass" : "fail",
+      robotsUnverified
+        ? robotsUnverifiedDetail
+        : !parsed
+          ? "No robots.txt — AI search bots are allowed by default."
+          : blockedSearch.length === 0
+            ? `${AI_SEARCH_BOTS.join(", ")} can all read this site — these are the crawlers that fetch pages to cite in ChatGPT, Claude and Perplexity answers.`
+            : `Blocked AI search crawlers: ${blockedSearch.join(", ")}. These fetch pages to cite in AI answers — blocked engines cannot cite you at all.`,
       3,
     ),
   );
   checks.push(
     mk(
       "AI training bots",
-      !parsed ? "pass" : blockedTraining.length === 0 ? "pass" : "warn",
-      !parsed
-        ? "No robots.txt — AI training crawlers are allowed by default."
-        : blockedTraining.length === 0
-          ? "Training crawlers (GPTBot, ClaudeBot, CCBot…) are allowed — your content may be used to train models."
-          : `Training crawlers blocked: ${blockedTraining.join(", ")}. That is a legitimate rights choice and does NOT affect AI search citations — only the search bots above decide those.`,
+      robotsUnverified ? "warn" : !parsed ? "pass" : blockedTraining.length === 0 ? "pass" : "warn",
+      robotsUnverified
+        ? robotsUnverifiedDetail
+        : !parsed
+          ? "No robots.txt — AI training crawlers are allowed by default."
+          : blockedTraining.length === 0
+            ? "Training crawlers (GPTBot, ClaudeBot, CCBot…) are allowed — your content may be used to train models."
+            : `Training crawlers blocked: ${blockedTraining.join(", ")}. That is a legitimate rights choice and does NOT affect AI search citations — only the search bots above decide those.`,
       1,
     ),
   );
@@ -1720,7 +1733,7 @@ async function analyzeAiReadiness(url: string, page: FetchResult): Promise<SeoTo
     url,
     page,
     checks,
-    llmsOk && blockedBots.length === 0
+    llmsOk && !robotsUnverified && blockedBots.length === 0
       ? "This site is well set up for AI search: llms.txt exists and no major AI crawler is blocked."
       : "AI search readiness has gaps — for the full 25+ check version, run BotView (linked below).",
   );
