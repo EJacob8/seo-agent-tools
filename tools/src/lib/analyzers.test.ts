@@ -1585,6 +1585,62 @@ describe("security-headers analyzer", () => {
     assert.equal(checkStatus(result, "Content-Security-Policy"), "pass");
     assert.equal(checkStatus(result, "Clickjacking protection"), "pass");
   });
+
+  it("fails value-blind headers: HSTS max-age=0, unsafe-url referrer, wildcard camera/mic (#253)", async () => {
+    const result = await runAnalyzer(
+      "security-headers",
+      makeFetchResult(GOOD_HTML, {
+        headers: {
+          "strict-transport-security": "max-age=0",
+          "referrer-policy": "unsafe-url",
+          "permissions-policy": "camera=*, microphone=*",
+        },
+      }),
+    );
+    assert.equal(checkStatus(result, "Strict-Transport-Security"), "fail");
+    assert.equal(checkStatus(result, "Referrer-Policy"), "fail");
+    assert.equal(checkStatus(result, "Permissions-Policy"), "fail");
+    const detail = (label: string) => result.checks.find((c) => c.label === label)?.detail ?? "";
+    assert.match(detail("Strict-Transport-Security"), /max-age=0 disables/);
+    assert.match(detail("Referrer-Policy"), /unsafe-url/);
+    assert.match(detail("Permissions-Policy"), /camera, microphone/);
+    for (const name of ["strict-transport-security", "referrer-policy", "permissions-policy"]) {
+      assert.equal(result.items?.find((i) => i.label === name)?.status, "fail");
+    }
+  });
+
+  it("warns on short HSTS, leaky referrer fallback and non-sensitive permission wildcards (#253)", async () => {
+    const result = await runAnalyzer(
+      "security-headers",
+      makeFetchResult(GOOD_HTML, {
+        headers: {
+          "strict-transport-security": "max-age=86400; includeSubDomains",
+          // Fallback chain: browsers apply the last recognised token.
+          "referrer-policy": "strict-origin, no-referrer-when-downgrade",
+          "permissions-policy": "camera=(), fullscreen=*",
+        },
+      }),
+    );
+    assert.equal(checkStatus(result, "Strict-Transport-Security"), "warn");
+    assert.equal(checkStatus(result, "Referrer-Policy"), "warn");
+    assert.equal(checkStatus(result, "Permissions-Policy"), "warn");
+  });
+
+  it("passes strong values, incl. a referrer fallback ending in a strict policy (#253)", async () => {
+    const result = await runAnalyzer(
+      "security-headers",
+      makeFetchResult(GOOD_HTML, {
+        headers: {
+          "strict-transport-security": "max-age=31536000; includeSubDomains",
+          "referrer-policy": "unsafe-url, strict-origin-when-cross-origin",
+          "permissions-policy": 'camera=(self "https://example.com"), microphone=()',
+        },
+      }),
+    );
+    assert.equal(checkStatus(result, "Strict-Transport-Security"), "pass");
+    assert.equal(checkStatus(result, "Referrer-Policy"), "pass");
+    assert.equal(checkStatus(result, "Permissions-Policy"), "pass");
+  });
 });
 
 describe("analyzer fixture harness completeness", () => {

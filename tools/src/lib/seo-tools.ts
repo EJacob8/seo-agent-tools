@@ -3484,6 +3484,177 @@ export function gradeContentSecurityPolicy(csp: string | null, isHttps: boolean)
   return grades;
 }
 
+export interface SecurityHeaderGrade {
+  status: SeoCheckStatus;
+  detail: string;
+}
+
+/** One year — the HSTS max-age floor OWASP and the preload list expect. */
+const HSTS_MIN_MAX_AGE = 31536000;
+
+/**
+ * Grade a Strict-Transport-Security value beyond presence (issue #253):
+ * `max-age=0` actively disables HSTS and a short max-age leaves the
+ * downgrade window open, yet both used to pass on presence alone.
+ * Returns null when there is no header; the presence check covers that.
+ */
+export function gradeStrictTransportSecurity(
+  hsts: string | null,
+  isHttps: boolean,
+): SecurityHeaderGrade | null {
+  if (!hsts) return null;
+  let maxAge: number | null = null;
+  for (const part of hsts.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim().toLowerCase() !== "max-age") continue;
+    const raw = part.slice(eq + 1).trim().replace(/^"|"$/g, "");
+    if (/^\d+$/.test(raw)) maxAge = Number(raw);
+    break; // first max-age wins; a malformed one invalidates the header
+  }
+  if (maxAge === null) {
+    return {
+      status: isHttps ? "warn" : "fail",
+      detail: `HSTS set but with no valid max-age (${hsts.slice(0, 60)}) — browsers ignore the header, so first-visit downgrade is still possible.`,
+    };
+  }
+  if (maxAge === 0) {
+    return {
+      status: "fail",
+      detail: "HSTS max-age=0 disables Strict-Transport-Security — browsers drop the policy and can be downgraded to HTTP.",
+    };
+  }
+  if (maxAge < HSTS_MIN_MAX_AGE) {
+    return {
+      status: "warn",
+      detail: `HSTS max-age=${maxAge} is under one year (${HSTS_MIN_MAX_AGE}) — the downgrade window reopens quickly; raise it once HTTPS is proven.`,
+    };
+  }
+  return { status: "pass", detail: `HSTS set: ${hsts.slice(0, 60)}.` };
+}
+
+const REFERRER_POLICIES = new Set([
+  "no-referrer",
+  "no-referrer-when-downgrade",
+  "same-origin",
+  "origin",
+  "strict-origin",
+  "origin-when-cross-origin",
+  "strict-origin-when-cross-origin",
+  "unsafe-url",
+]);
+
+/**
+ * Grade a Referrer-Policy value beyond presence (issue #253): `unsafe-url`
+ * leaks full URLs everywhere — the opposite of this check's purpose — yet
+ * used to pass. A comma list is a fallback chain: browsers apply the last
+ * token they recognise, so that is the one graded.
+ */
+export function gradeReferrerPolicy(referrer: string | null): SecurityHeaderGrade | null {
+  if (!referrer) return null;
+  const recognised = referrer
+    .split(",")
+    .map((t) => t.trim().toLowerCase())
+    .filter((t) => REFERRER_POLICIES.has(t));
+  const policy = recognised[recognised.length - 1];
+  if (!policy) {
+    return {
+      status: "warn",
+      detail: `Referrer-Policy value "${referrer.slice(0, 60)}" is not a recognised policy — browsers ignore it.`,
+    };
+  }
+  if (policy === "unsafe-url") {
+    return {
+      status: "fail",
+      detail: "Referrer-Policy: unsafe-url sends the full URL (with query strings) to every origin — use strict-origin-when-cross-origin or stricter.",
+    };
+  }
+  if (policy === "no-referrer-when-downgrade" || policy === "origin-when-cross-origin") {
+    return {
+      status: "warn",
+      detail: `Referrer-Policy: ${policy} still sends the full URL to same-scheme cross-origin destinations — strict-origin-when-cross-origin leaks less.`,
+    };
+  }
+  return { status: "pass", detail: `Set: ${referrer.slice(0, 60)}.` };
+}
+
+/** Features whose wildcard grant hands a powerful capability to every origin. */
+const SENSITIVE_PERMISSIONS_FEATURES = new Set([
+  "camera",
+  "microphone",
+  "geolocation",
+  "payment",
+  "usb",
+  "serial",
+  "bluetooth",
+  "display-capture",
+  "clipboard-read",
+  "clipboard-write",
+]);
+
+/**
+ * Grade a Permissions-Policy value beyond presence (issue #253):
+ * `camera=*, microphone=*` grants those features to every origin, yet used
+ * to pass as "explicitly scoped". Wildcards on sensitive features fail;
+ * wildcards elsewhere warn.
+ */
+export function gradePermissionsPolicy(permissions: string | null): SecurityHeaderGrade | null {
+  if (!permissions) return null;
+  // Split on top-level commas only: allowlists contain commas inside ().
+  const directives: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const ch of permissions) {
+    if (ch === "(") depth++;
+    if (ch === ")") depth = Math.max(0, depth - 1);
+    if (ch === "," && depth === 0) {
+      directives.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) directives.push(current);
+  const wildcardSensitive: string[] = [];
+  const wildcardOther: string[] = [];
+  let parsed = 0;
+  for (const directive of directives) {
+    const eq = directive.indexOf("=");
+    if (eq === -1) continue;
+    const feature = directive.slice(0, eq).trim().toLowerCase();
+    if (!feature) continue;
+    parsed++;
+    const allowlist = directive
+      .slice(eq + 1)
+      .trim()
+      .replace(/^\(|\)$/g, "")
+      .split(/\s+/)
+      .map((t) => t.replace(/^"|"$/g, ""))
+      .filter(Boolean);
+    if (!allowlist.includes("*")) continue;
+    (SENSITIVE_PERMISSIONS_FEATURES.has(feature) ? wildcardSensitive : wildcardOther).push(feature);
+  }
+  if (parsed === 0) {
+    return {
+      status: "warn",
+      detail: `Permissions-Policy value "${permissions.slice(0, 60)}" has no feature=allowlist directives — browsers ignore it.`,
+    };
+  }
+  if (wildcardSensitive.length) {
+    return {
+      status: "fail",
+      detail: `Permissions-Policy grants ${wildcardSensitive.join(", ")} to every origin (*) — scope sensitive features to () or named origins.`,
+    };
+  }
+  if (wildcardOther.length) {
+    return {
+      status: "warn",
+      detail: `Permissions-Policy grants ${wildcardOther.join(", ")} to every origin (*) — scope features to () or named origins where possible.`,
+    };
+  }
+  return { status: "pass", detail: "Browser features are explicitly scoped." };
+}
+
 async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<SeoToolResult> {
   const found = new Map(collectSecurityHeaders(page.headers).map((h) => [h.name, h.value]));
   const checks: WCheck[] = [];
@@ -3492,11 +3663,12 @@ async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<S
     mk("Served over HTTPS", isHttps ? "pass" : "fail", isHttps ? "Final URL is HTTPS." : "Final URL is plain HTTP — a ranking and trust problem before headers even matter.", 2),
   );
   const hsts = found.get("strict-transport-security");
+  const hstsGrade = gradeStrictTransportSecurity(hsts ?? null, isHttps);
   checks.push(
     mk(
       "Strict-Transport-Security",
-      hsts ? "pass" : isHttps ? "warn" : "fail",
-      hsts ? `HSTS set: ${hsts.slice(0, 60)}.` : "No HSTS header — browsers can still be downgraded to HTTP on first visit.",
+      hstsGrade ? hstsGrade.status : isHttps ? "warn" : "fail",
+      hstsGrade ? hstsGrade.detail : "No HSTS header — browsers can still be downgraded to HTTP on first visit.",
       2,
     ),
   );
@@ -3532,25 +3704,32 @@ async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<S
     ),
   );
   const referrer = found.get("referrer-policy");
+  const referrerGrade = gradeReferrerPolicy(referrer ?? null);
   checks.push(
     mk(
       "Referrer-Policy",
-      referrer ? "pass" : "warn",
-      referrer ? `Set: ${referrer.slice(0, 60)}.` : "No Referrer-Policy — full URLs (with query strings) leak to third parties.",
+      referrerGrade ? referrerGrade.status : "warn",
+      referrerGrade ? referrerGrade.detail : "No Referrer-Policy — full URLs (with query strings) leak to third parties.",
     ),
   );
   const permissions = found.get("permissions-policy");
+  const permissionsGrade = gradePermissionsPolicy(permissions ?? null);
   checks.push(
     mk(
       "Permissions-Policy",
-      permissions ? "pass" : "warn",
-      permissions ? "Browser features are explicitly scoped." : "No Permissions-Policy — camera/mic/geolocation defaults are left to the browser.",
+      permissionsGrade ? permissionsGrade.status : "warn",
+      permissionsGrade ? permissionsGrade.detail : "No Permissions-Policy — camera/mic/geolocation defaults are left to the browser.",
     ),
   );
+  const gradeByName = new Map<string, SecurityHeaderGrade | null>([
+    ["strict-transport-security", hstsGrade],
+    ["referrer-policy", referrerGrade],
+    ["permissions-policy", permissionsGrade],
+  ]);
   const items: SeoResultItem[] = SECURITY_HEADER_NAMES.map((name) => ({
     label: name,
     value: found.get(name) ? String(found.get(name)).slice(0, 110) : "MISSING",
-    status: found.get(name) ? "pass" : "warn",
+    status: gradeByName.get(name)?.status ?? (found.get(name) ? "pass" : "warn"),
   }));
   const present = SECURITY_HEADER_NAMES.filter((n) => found.get(n)).length;
   return finish(
