@@ -485,6 +485,42 @@ function getMeta(html: string, key: string, byProperty = false): string | null {
 }
 
 /**
+ * The character encoding the page declares in its markup: `<meta charset>`
+ * first, else `<meta http-equiv="Content-Type" content="…; charset=…">`.
+ * Both checkers asked getMeta() for `name="content-type"`, which the standard
+ * http-equiv form never has, and scanned raw HTML for `<meta charset>`, so a
+ * commented-out tag counted (#223). Comments and other non-rendered blocks
+ * are skipped here.
+ */
+function declaredCharset(html: string): { charset: string; via: "meta charset" | "http-equiv" } | null {
+  const metas = allTags(stripNonRenderedBlocks(html), "meta").map(tagAttributes);
+  const charsetTag = metas.find((a) => (a.get("charset") ?? "").trim() !== "");
+  if (charsetTag) return { charset: (charsetTag.get("charset") ?? "").trim(), via: "meta charset" };
+  for (const a of metas) {
+    if ((a.get("http-equiv") ?? "").trim().toLowerCase() !== "content-type") continue;
+    const m = (a.get("content") ?? "").match(/charset\s*=\s*["']?([^\s;"']+)/i);
+    if (m) return { charset: m[1], via: "http-equiv" };
+  }
+  return null;
+}
+
+/**
+ * A tag's attributes by lowercase name, read one attribute at a time so text
+ * inside a quoted value is never taken for another attribute: attr() would
+ * read the `charset=UTF-8"` inside `content="text/html; charset=UTF-8"` as a
+ * charset attribute. The first occurrence of a name wins, as in HTML.
+ */
+function tagAttributes(tag: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const body = tag.replace(/^<[^\s>\/]+/, "").replace(/\/?>$/, "");
+  for (const m of body.matchAll(/([^\s"'=<>\/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+    const name = m[1].toLowerCase();
+    if (!out.has(name)) out.set(name, m[2] ?? m[3] ?? m[4] ?? "");
+  }
+  return out;
+}
+
+/**
  * Every canonical href declared on the page, in document order, with
  * empty/whitespace-only hrefs dropped: an empty canonical is not a
  * canonical, and letting the first (empty) tag win hides a valid one
@@ -1006,10 +1042,13 @@ async function analyzeTechnical(url: string, page: FetchResult): Promise<SeoTool
   checks.push(
     mk("Mobile viewport", viewport ? "pass" : "fail", viewport ? `Viewport: ${viewport}` : "No viewport meta tag — the page will render zoomed-out on phones."),
   );
-  const charsetTag = allTags(html, "meta").find((t) => attr(t, "charset") !== null);
-  const httpEquiv = getMeta(html, "content-type");
+  const charset = declaredCharset(html);
   checks.push(
-    mk("Character encoding", charsetTag || httpEquiv ? "pass" : "warn", charsetTag ? `Charset declared: ${attr(charsetTag, "charset")}` : httpEquiv ? "Charset declared via http-equiv." : "No charset declaration found in the HTML."),
+    mk(
+      "Character encoding",
+      charset ? "pass" : "warn",
+      !charset ? "No charset declaration found in the HTML." : charset.via === "meta charset" ? `Charset declared: ${charset.charset}` : `Charset declared via http-equiv: ${charset.charset}`,
+    ),
   );
   const origin = final.origin;
   const [robotsRes, sitemapRes] = await Promise.all([
@@ -1527,9 +1566,7 @@ async function analyzeMetaTags(url: string, page: FetchResult): Promise<SeoToolR
   );
   items.push({ label: "Robots meta", value: robotsMeta ?? "not set (indexable)", status: robotsMeta && /noindex/i.test(robotsMeta) ? "fail" : "pass" });
   add("Viewport", getMeta(html, "viewport"));
-  const charsetTag = allTags(html, "meta").find((t) => attr(t, "charset") !== null);
-  const charset = charsetTag ? attr(charsetTag, "charset") : getMeta(html, "content-type");
-  add("Charset", charset);
+  add("Charset", declaredCharset(html)?.charset ?? null);
   add("Favicon", getFavicon(html), 1, "warn");
   const langTag = html.match(/<html\b(?:[^>"']+|"[^"]*"|'[^']*')*>/i)?.[0];
   const lang = langTag ? attr(langTag, "lang") : null;

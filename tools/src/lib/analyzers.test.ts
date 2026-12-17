@@ -401,6 +401,53 @@ describe("sitemap analyzer", () => {
   });
 });
 
+describe("charset declarations (#223)", () => {
+  const page = (head: string) => `<html><head><title>T</title>${head}</head><body><h1>Hi</h1></body></html>`;
+  const technical = async (head: string) => {
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page(head) } }));
+    try {
+      return await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    } finally {
+      restore();
+    }
+  };
+  const detailOf = (result: { checks: { label: string; detail: string }[] }, label: string) => result.checks.find((c) => c.label === label)?.detail ?? "";
+
+  it("finds <meta http-equiv=\"Content-Type\"> in both checkers", async () => {
+    const head = `<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">`;
+    const tech = await technical(head);
+    assert.equal(checkStatus(tech, "Character encoding"), "pass");
+    assert.equal(detailOf(tech, "Character encoding"), "Charset declared via http-equiv: UTF-8");
+    const meta = await runAnalyzer("metatags", makeFetchResult(page(head)));
+    assert.equal(checkStatus(meta, "Charset"), "pass");
+    assert.equal(meta.items?.find((i) => i.label === "Charset")?.value, "UTF-8");
+  });
+
+  it("reads the http-equiv form with no space before charset, and never a charset inside another attribute's value", async () => {
+    const tech = await technical(`<meta http-equiv="Content-Type" content="text/html;charset=utf-8">`);
+    assert.equal(detailOf(tech, "Character encoding"), "Charset declared via http-equiv: utf-8");
+    const meta = await runAnalyzer("metatags", makeFetchResult(page(`<meta name="x" content="a charset=bogus">`)));
+    assert.equal(checkStatus(meta, "Charset"), "fail");
+  });
+
+  it("reads a quoted or spaced charset and any http-equiv case", async () => {
+    const meta = await runAnalyzer("metatags", makeFetchResult(page(`<meta HTTP-EQUIV="content-type" content='text/html;charset = "windows-1252"'>`)));
+    assert.equal(meta.items?.find((i) => i.label === "Charset")?.value, "windows-1252");
+  });
+
+  it("does not count a commented-out <meta charset> or an http-equiv without a charset", async () => {
+    for (const head of [`<!-- <meta charset="utf-8"> -->`, `<meta http-equiv="Content-Type" content="text/html">`, `<meta name="content-type" content="x">`]) {
+      assert.equal(checkStatus(await technical(head), "Character encoding"), "warn", head);
+      assert.equal(checkStatus(await runAnalyzer("metatags", makeFetchResult(page(head))), "Charset"), "fail", head);
+    }
+  });
+
+  it("still prefers <meta charset>", async () => {
+    const tech = await technical(`<meta charset="utf-8"><meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">`);
+    assert.equal(detailOf(tech, "Character encoding"), "Charset declared: utf-8");
+  });
+});
+
 describe("on-page analyzer", () => {
   it("checks counts and order using only rendered headings", async (t) => {
     const body = `<!-- <h2>Old</h2> --><script>const s = "<h1>Fake</h1>";</script>
