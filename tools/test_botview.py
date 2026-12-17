@@ -634,6 +634,39 @@ class CheckPageTest(unittest.TestCase):
         self.assertEqual(r["site"], "https://example.com")
         self.assertEqual(r["score"], 100)
 
+    def test_uppercase_scheme_is_not_doubled(self):
+        # Scheme names are case-insensitive (RFC 3986 section 3.1):
+        # "HTTPS://example.com" already has a scheme. The old
+        # startswith("http") check prepended a second one, so the
+        # audit fetched "https://HTTPS://example.com/" and failed.
+        self.stub(_audit_fixture())
+        r = botview.audit("HTTPS://example.com")
+        self.assertEqual(r["site"], "https://example.com")
+        self.assertEqual(r["score"], 100)
+
+    def test_mixed_case_http_scheme_is_kept(self):
+        self.stub({url.replace("https://", "http://"): resp
+                   for url, resp in _audit_fixture().items()})
+        r = botview.audit("Http://example.com")
+        self.assertEqual(r["site"], "http://example.com")
+        self.assertEqual(r["score"], 100)
+
+    def test_bare_host_beginning_with_http_gets_a_scheme(self):
+        # "httpbin.org" merely begins with the letters "http"; it has
+        # no scheme. The old check mistook it for a full URL and the
+        # fetches went out scheme-less ("httpbin.org/").
+        self.stub({url.replace("example.com", "httpbin.org"): resp
+                   for url, resp in _audit_fixture().items()})
+        r = botview.audit("httpbin.org")
+        self.assertEqual(r["site"], "https://httpbin.org")
+        self.assertEqual(r["score"], 100)
+
+    def test_protocol_relative_base_gets_https(self):
+        self.stub(_audit_fixture())
+        r = botview.audit("//example.com")
+        self.assertEqual(r["site"], "https://example.com")
+        self.assertEqual(r["score"], 100)
+
     def test_llms_txt_must_start_with_a_heading(self):
         self.stub(_audit_fixture(
             llms=(200, "Example Site\n\nNo heading.\n")))
