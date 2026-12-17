@@ -1592,7 +1592,7 @@ async function analyzeOnPage(url: string, page: FetchResult): Promise<SeoToolRes
   checks.push(
     mk(
       "Title length",
-      !title ? "fail" : tLen >= 30 && tLen <= 60 ? "pass" : tLen >= 20 && tLen <= 70 ? "warn" : "fail",
+      !title ? "fail" : titleDistance(tLen) === 0 ? "pass" : titleDistance(tLen) <= 10 ? "warn" : "fail",
       title ? `Title is ${tLen} characters: “${title}” (aim for 30–60).` : "No title tag found.",
       2,
     ),
@@ -2478,10 +2478,26 @@ interface PageProfile {
   score: number;
 }
 
+function titleDistance(length: number): number {
+  // A missing title should never beat a present but overlong one.
+  return length === 0 ? Infinity : Math.max(30 - length, length - 60, 0);
+}
+
+function compareTitleLengths(ours: number, theirs: number): WCheck {
+  const a = titleDistance(ours);
+  const b = titleDistance(theirs);
+  const verdict = a === b ? "tied" : a < b ? "you're ahead" : "competitor is ahead";
+  return mk(
+    "Title length",
+    a <= b ? "pass" : a <= 10 ? "warn" : "fail",
+    `You: ${ours} chars · Competitor: ${theirs} chars (aim for 30–60) — ${verdict}.`,
+  );
+}
+
 function profileScore(p: Omit<PageProfile, "score" | "label">): number {
   let s = 0;
   if (p.status === 200) s += 20;
-  if (p.titleLen >= 30 && p.titleLen <= 60) s += 15;
+  if (titleDistance(p.titleLen) === 0) s += 15;
   else if (p.title) s += 7;
   if (p.descLen >= 120 && p.descLen <= 160) s += 15;
   else if (p.descLen > 0) s += 7;
@@ -2551,7 +2567,7 @@ async function analyzeCompetitor(url: string, page: FetchResult, url2: string): 
     mk("Overall score", a.score >= b.score ? "pass" : "warn", `Your page scores ${a.score}/100 vs the competitor's ${b.score}/100 on the same on-page rubric.`, 3),
     cmp("Response time", a.ms, b.ms, false, (n) => `${n.toLocaleString()} ms`),
     cmp("Word count", a.words, b.words, true, (n) => n.toLocaleString()),
-    cmp("Title length", a.titleLen, b.titleLen, true),
+    compareTitleLengths(a.titleLen, b.titleLen),
     mk("Meta description", a.descLen > 0 && b.descLen === 0 ? "pass" : a.descLen === 0 ? "fail" : "pass", `You: ${a.descLen} chars · Competitor: ${b.descLen} chars.`),
     mk("H1 headings", a.h1 === 1 ? "pass" : "warn", `You: ${a.h1} H1 · Competitor: ${b.h1} H1 (exactly one each is ideal).`),
     cmp("H2 sections", a.h2, b.h2),
