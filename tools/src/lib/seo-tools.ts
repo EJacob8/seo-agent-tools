@@ -2228,9 +2228,33 @@ async function analyzeCompetitor(url: string, page: FetchResult, url2: string): 
 
 /* ---------------- 13. Content brief generator ---------------- */
 
+/**
+ * A case-insensitive pattern for `keyword` as a whole word or phrase: no
+ * letter or digit may touch either end, and its words may be separated by
+ * any run of whitespace. A plain substring test let "cat" match inside
+ * "category", so a page that never uses the keyword got occurrences, a
+ * density and passing placement checks (#248).
+ */
+function keywordPattern(keyword: string): RegExp | null {
+  const words = keyword.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return null;
+  const phrase = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+  return new RegExp(`(?<![\\p{L}\\p{N}])${phrase}(?![\\p{L}\\p{N}])`, "giu");
+}
+
+/** How many times `keyword` appears in `text` as a whole word or phrase. */
+export function countKeyword(text: string, keyword: string): number {
+  const re = keywordPattern(keyword);
+  return re ? (text.match(re)?.length ?? 0) : 0;
+}
+
+/** Whether `text` contains `keyword` as a whole word or phrase. */
+export function hasKeyword(text: string, keyword: string): boolean {
+  return countKeyword(text, keyword) > 0;
+}
+
 async function analyzeBrief(keywordRaw: string, page: FetchResult | null, url: string): Promise<SeoToolResult> {
   const keyword = keywordRaw.trim();
-  const kw = keyword.toLowerCase();
   const cap = keyword.charAt(0).toUpperCase() + keyword.slice(1);
   const outline = [
     `${cap}: what it is and why it matters`,
@@ -2260,11 +2284,11 @@ async function analyzeBrief(keywordRaw: string, page: FetchResult | null, url: s
     const h2s = tagContents(headingHtml, "h2").map((h) => h.toLowerCase());
     const text = visibleText(html);
     currentWords = text ? text.split(/\s+/).filter(Boolean).length : 0;
-    const occurrences = kw ? (text.toLowerCase().split(kw).length - 1) : 0;
+    const occurrences = countKeyword(text, keyword);
     const density = currentWords ? ((occurrences / currentWords) * 100).toFixed(2) : "0";
-    checks.push(mk("Keyword in title", title.includes(kw) ? "pass" : "fail", title.includes(kw) ? `The title contains “${keyword}”.` : `The title does not contain “${keyword}” — rewrite it around the keyword.`, 2));
-    checks.push(mk("Keyword in H1", h1s.some((h) => h.includes(kw)) ? "pass" : "fail", h1s.some((h) => h.includes(kw)) ? "The H1 contains the keyword." : `No H1 contains “${keyword}” (H1s found: ${h1s.length}).`, 2));
-    checks.push(mk("Keyword in H2s", h2s.some((h) => h.includes(kw)) ? "pass" : "warn", h2s.some((h) => h.includes(kw)) ? "At least one H2 contains the keyword or a close variant." : "No H2 mentions the keyword — weave it into 2–3 section headings naturally."));
+    checks.push(mk("Keyword in title", hasKeyword(title, keyword) ? "pass" : "fail", hasKeyword(title, keyword) ? `The title contains “${keyword}”.` : `The title does not contain “${keyword}” — rewrite it around the keyword.`, 2));
+    checks.push(mk("Keyword in H1", h1s.some((h) => hasKeyword(h, keyword)) ? "pass" : "fail", h1s.some((h) => hasKeyword(h, keyword)) ? "The H1 contains the keyword." : `No H1 contains “${keyword}” (H1s found: ${h1s.length}).`, 2));
+    checks.push(mk("Keyword in H2s", h2s.some((h) => hasKeyword(h, keyword)) ? "pass" : "warn", h2s.some((h) => hasKeyword(h, keyword)) ? "At least one H2 contains the keyword or a close variant." : "No H2 mentions the keyword — weave it into 2–3 section headings naturally."));
     checks.push(
       mk("Keyword density", occurrences > 0 && Number(density) <= 2.5 ? "pass" : occurrences === 0 ? "fail" : "warn", `“${keyword}” appears ${occurrences} time(s) in ${currentWords.toLocaleString()} words (${density}% density). 0.5–2% is a natural range; never stuff.`),
     );
@@ -2385,16 +2409,16 @@ async function analyzeKeywordTraffic(keywordRaw: string, page: FetchResult | nul
     const meta = (getMeta(html, "description") ?? "").toLowerCase();
     const text = visibleText(html);
     currentWords = text ? text.split(/\s+/).filter(Boolean).length : 0;
-    occurrences = kw ? text.toLowerCase().split(kw).length - 1 : 0;
+    occurrences = countKeyword(text, keyword);
     density = currentWords ? ((occurrences / currentWords) * 100).toFixed(2) : "0";
     const first100 = text.split(/\s+/).filter(Boolean).slice(0, 100).join(" ").toLowerCase();
-    checks.push(mk("Keyword in title", title.includes(kw) ? "pass" : "fail", title.includes(kw) ? `The title contains “${keyword}”.` : `The title does not contain “${keyword}” — a page cannot rank for a phrase its title never names.`, 2));
-    checks.push(mk("Keyword in H1", h1s.some((h) => h.includes(kw)) ? "pass" : "fail", h1s.some((h) => h.includes(kw)) ? "The H1 contains the keyword." : `No H1 contains “${keyword}” (H1s found: ${h1s.length}).`, 2));
-    checks.push(mk("Keyword in meta description", meta.includes(kw) ? "pass" : "warn", meta.includes(kw) ? "The meta description names the keyword — the snippet reads as relevant to the query." : "The meta description never names the keyword — the snippet will read as off-topic for this query."));
+    checks.push(mk("Keyword in title", hasKeyword(title, keyword) ? "pass" : "fail", hasKeyword(title, keyword) ? `The title contains “${keyword}”.` : `The title does not contain “${keyword}” — a page cannot rank for a phrase its title never names.`, 2));
+    checks.push(mk("Keyword in H1", h1s.some((h) => hasKeyword(h, keyword)) ? "pass" : "fail", h1s.some((h) => hasKeyword(h, keyword)) ? "The H1 contains the keyword." : `No H1 contains “${keyword}” (H1s found: ${h1s.length}).`, 2));
+    checks.push(mk("Keyword in meta description", hasKeyword(meta, keyword) ? "pass" : "warn", hasKeyword(meta, keyword) ? "The meta description names the keyword — the snippet reads as relevant to the query." : "The meta description never names the keyword — the snippet will read as off-topic for this query."));
     const slugInUrl = slug !== "" && page.finalUrl.toLowerCase().includes(slug);
     checks.push(mk("Keyword in URL", slugInUrl ? "pass" : "warn", slugInUrl ? `The page URL contains the keyword slug “${slug}”.` : `The page URL does not contain “${slug}” — a keyword-bearing slug is a small, durable ranking signal.`));
-    checks.push(mk("Keyword in H2s", h2s.some((h) => h.includes(kw)) ? "pass" : "warn", h2s.some((h) => h.includes(kw)) ? "At least one H2 contains the keyword." : "No H2 mentions the keyword — weave it into 2–3 section headings naturally."));
-    checks.push(mk("Keyword in first 100 words", first100.includes(kw) ? "pass" : "warn", first100.includes(kw) ? "The keyword appears in the first 100 words — readers and crawlers meet it immediately." : "The keyword never appears in the first 100 words — open with the topic instead of burying it."));
+    checks.push(mk("Keyword in H2s", h2s.some((h) => hasKeyword(h, keyword)) ? "pass" : "warn", h2s.some((h) => hasKeyword(h, keyword)) ? "At least one H2 contains the keyword." : "No H2 mentions the keyword — weave it into 2–3 section headings naturally."));
+    checks.push(mk("Keyword in first 100 words", hasKeyword(first100, keyword) ? "pass" : "warn", hasKeyword(first100, keyword) ? "The keyword appears in the first 100 words — readers and crawlers meet it immediately." : "The keyword never appears in the first 100 words — open with the topic instead of burying it."));
     checks.push(
       mk("Keyword density", occurrences > 0 && Number(density) <= 2.5 ? "pass" : occurrences === 0 ? "fail" : "warn", `“${keyword}” appears ${occurrences} time(s) in ${currentWords.toLocaleString()} words (${density}% density). 0.5–2% is a natural range; never stuff.`),
     );

@@ -800,6 +800,47 @@ describe("brief analyzer", () => {
   });
 });
 
+describe("keyword matching on whole words (#248)", () => {
+  const CATEGORY_HTML = `<!doctype html><html><head><title>Product categories</title>
+<meta name="description" content="Browse every category in the shop."></head>
+<body><h1>All categories</h1><h2>Top category picks</h2>
+<p>Each category groups related products. Categories help you find things fast, and every category page lists its subcategories.</p>
+</body></html>`;
+
+  for (const tool of ["brief", "keyword-traffic"] as const) {
+    it(`${tool}: "cat" does not match inside "category"`, async () => {
+      const page = makeFetchResult(CATEGORY_HTML, { finalUrl: `${ORIGIN}/categories` });
+      const result = await runAnalyzer(tool, page, { keyword: "cat", url: `${ORIGIN}/categories` });
+      assert.equal(checkStatus(result, "Keyword in title"), "fail");
+      assert.equal(checkStatus(result, "Keyword in H1"), "fail");
+      assert.equal(checkStatus(result, "Keyword in H2s"), "warn");
+      assert.equal(checkStatus(result, "Keyword density"), "fail");
+      assert.match(result.checks.find((c) => c.label === "Keyword density")?.detail ?? "", /appears 0 time\(s\)/);
+    });
+  }
+
+  it("keyword-traffic: the meta description and first 100 words need the whole word too", async () => {
+    const page = makeFetchResult(CATEGORY_HTML, { finalUrl: `${ORIGIN}/categories` });
+    const result = await runAnalyzer("keyword-traffic", page, { keyword: "cat", url: `${ORIGIN}/categories` });
+    assert.equal(checkStatus(result, "Keyword in meta description"), "warn");
+    assert.equal(checkStatus(result, "Keyword in first 100 words"), "warn");
+    assert.match(result.items?.find((i) => i.label === "Occurrences on page")?.value ?? "", /^0 in /);
+  });
+
+  it("still counts the keyword next to punctuation, in any case, and a phrase across a line break", async () => {
+    const html = `<html><head><title>Cat food: a guide</title></head><body><h1>Feeding your cat</h1>
+<p>A cat, an adult Cat. Your cat's diet matters. SEO
+audit tips and a seo audit checklist.</p></body></html>`;
+    const page = makeFetchResult(html);
+    const cat = await runAnalyzer("brief", page, { keyword: "cat" });
+    assert.equal(checkStatus(cat, "Keyword in title"), "pass");
+    assert.equal(checkStatus(cat, "Keyword in H1"), "pass");
+    assert.match(cat.checks.find((c) => c.label === "Keyword density")?.detail ?? "", /appears 5 time\(s\)/);
+    const phrase = await runAnalyzer("keyword-traffic", page, { keyword: "seo audit" });
+    assert.match(phrase.items?.find((i) => i.label === "Occurrences on page")?.value ?? "", /^2 in /);
+  });
+});
+
 describe("technical analyzer: non-rendered markup", () => {
   it("does not read the title, meta description or canonical from <template>, <svg> or comments", async (t) => {
     const page =
