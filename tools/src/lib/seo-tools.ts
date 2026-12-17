@@ -486,13 +486,16 @@ function attr(tag: string, name: string): string | null {
   return m ? (m[1] ?? m[2] ?? m[3] ?? "") : null;
 }
 
+// A tag name must end at whitespace, "/" or ">": a hyphen is a non-word
+// character, so \b would let custom elements such as <meta-x>, <img-foo>
+// and <h1-x> match the meta/img/heading scans (#221).
 function allTags(html: string, name: string): string[] {
-  return html.match(new RegExp(`<${name}\\b${TAG_ATTRS}>`, "gi")) ?? [];
+  return html.match(new RegExp(`<${name}(?=[\\s/>])${TAG_ATTRS}>`, "gi")) ?? [];
 }
 
 function tagContents(html: string, name: string): string[] {
   const out: string[] = [];
-  const re = new RegExp(`<${name}\\b${TAG_ATTRS}>([\\s\\S]*?)</${name}>`, "gi");
+  const re = new RegExp(`<${name}(?=[\\s/>])${TAG_ATTRS}>([\\s\\S]*?)</${name}>`, "gi");
   let m: RegExpExecArray | null;
   while ((m = re.exec(html))) out.push(stripTags(m[1]));
   return out;
@@ -704,12 +707,12 @@ export function collectImages(html: string, base: string): ImgInfo[] {
   // Walk <picture> blocks and standalone <img> tags in document order so a
   // picture's <source> candidates are credited to the <img> inside it,
   // while alt/dimensions/lazy keep reading from that <img> as before.
-  const re = /<picture\b(?:[^>"']+|"[^"]*"|'[^']*')*>[\s\S]*?<\/picture>|<img\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi;
+  const re = /<picture(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>[\s\S]*?<\/picture>|<img(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>/gi;
   const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
   while ((m = re.exec(renderedHtml))) {
     const block = m[0];
-    const isPicture = /^<picture\b/i.test(block);
+    const isPicture = /^<picture(?=[\s/>])/i.test(block);
     const tag = isPicture ? allTags(block, "img")[0] : block;
     if (!tag) continue;
     const sourceTags = isPicture ? allTags(block, "source") : [];
@@ -1240,7 +1243,7 @@ function isJsonLdScript(attrs: string): boolean {
  */
 function stripInertMarkup(html: string): string {
   return html.replace(
-    /<script\b[^>]*>[\s\S]*?<\/script\s*>|<!--[\s\S]*?-->|<(template|noscript|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,
+    /<script(?=[\s/>])[^>]*>[\s\S]*?<\/script\s*>|<!--[\s\S]*?-->|<(template|noscript|svg)(?=[\s/>])[^>]*>[\s\S]*?<\/\1\s*>/gi,
     (block) => (/^<script/i.test(block) ? block : " "),
   );
 }
@@ -1249,7 +1252,7 @@ function readJsonLd(html: string) {
   const parsed: unknown[] = [];
   let blockCount = 0;
   let invalid = 0;
-  for (const [, attrs, inner] of stripInertMarkup(html).matchAll(/<script\b((?:[^>"']+|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/gi)) {
+  for (const [, attrs, inner] of stripInertMarkup(html).matchAll(/<script(?=[\s/>])((?:[^>"']+|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/gi)) {
     if (!isJsonLdScript(attrs)) continue;
     blockCount++;
     try {
@@ -1505,7 +1508,7 @@ async function analyzeSitemap(url: string, page: FetchResult): Promise<SeoToolRe
   const isUrlset = /<(?:[\w.-]+:)?urlset(?:\s|>|\/)/i.test(xml);
   const validFormat = isIndex || isUrlset;
   const contentType = (sitemapRes.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-  const isHtml = /^\s*(?:<!--[\s\S]*?-->\s*)*(?:<!doctype\s+html\b|<html\b)/i.test(xml.replace(/^\uFEFF/, "")) || contentType === "text/html";
+  const isHtml = /^\s*(?:<!--[\s\S]*?-->\s*)*(?:<!doctype\s+html(?=[\s/>])|<html(?=[\s/>]))/i.test(xml.replace(/^\uFEFF/, "")) || contentType === "text/html";
   checks.push(
     mk(
       "Sitemap format",
@@ -1618,7 +1621,7 @@ async function analyzeOnPage(url: string, page: FetchResult): Promise<SeoToolRes
     mk("H2 / H3 structure", h2s.length >= 2 ? "pass" : h2s.length === 1 ? "warn" : "fail", `${h2s.length} H2 and ${h3s.length} H3 headings structure the page.`),
   );
   // Heading order: first heading on the page should be the H1.
-  const firstHeading = headingHtml.match(/<h([1-6])\b/i);
+  const firstHeading = headingHtml.match(/<h([1-6])(?=[\s/>])/i);
   checks.push(
     mk(
       "Heading order",
@@ -1722,7 +1725,7 @@ async function analyzeMetaTags(url: string, page: FetchResult): Promise<SeoToolR
   add("Viewport", getMeta(html, "viewport"));
   add("Charset", declaredCharset(html)?.charset ?? null);
   add("Favicon", getFavicon(html), 1, "warn");
-  const langTag = html.match(/<html\b(?:[^>"']+|"[^"]*"|'[^']*')*>/i)?.[0];
+  const langTag = html.match(/<html(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>/i)?.[0];
   const lang = langTag ? attr(langTag, "lang") : null;
   add("Language (html lang)", lang, 1, "warn");
   const fails = failCount(checks);
@@ -2117,7 +2120,7 @@ export interface LinkInfo {
 function linkAnchorText(tag: string, inner: string): string {
   const text = stripTags(inner);
   if (text) return text;
-  const alts = (inner.match(/<img\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi) ?? [])
+  const alts = (inner.match(/<img(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>/gi) ?? [])
     .map((img) => (attr(img, "alt") ?? "").trim())
     .filter(Boolean);
   if (alts.length > 0) return stripTags(alts.join(" "));
@@ -2131,7 +2134,7 @@ function linkAnchorText(tag: string, inner: string): string {
 export function collectLinks(html: string, finalUrl: string): LinkInfo[] {
   const out: LinkInfo[] = [];
   const origin = new URL(finalUrl).origin;
-  const re = /<a\b((?:[^>"']+|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/a>/gi;
+  const re = /<a(?=[\s/>])((?:[^>"']+|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/a>/gi;
   const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
   while ((m = re.exec(renderedHtml))) {
@@ -2221,7 +2224,7 @@ async function analyzeLocal(url: string, page: FetchResult): Promise<SeoToolResu
   if (street) items.push({ label: "Address", value: street + (zip ? `, ${zip}` : ""), status: "pass" });
   const mapsLink =
     /href\s*=\s*["'][^"']*(google\.com\/maps|maps\.google|goo\.gl\/maps|maps\.app\.goo\.gl)/i.test(html) ||
-    /<iframe\b(?:[^>"']+|"[^"]*"|'[^']*')*?\bsrc\s*=\s*["'][^"']*google\.com\/maps\/embed/i.test(html);
+    /<iframe(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*?\bsrc\s*=\s*["'][^"']*google\.com\/maps\/embed/i.test(html);
   checks.push(
     mk("Google Maps link or embed", mapsLink ? "pass" : "warn", mapsLink ? "The page links to or embeds Google Maps — visitors can get directions in one tap." : "No Google Maps link or embedded map found. A directions link is one of the highest-converting elements on a local page."),
   );
@@ -2779,13 +2782,13 @@ export interface HeadingInfo {
 }
 
 function stripNonRenderedBlocks(html: string): string {
-  return html.replace(/<!--[\s\S]*?-->|<(script|style|noscript|template|svg)\b(?:[^>"']+|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi, " ");
+  return html.replace(/<!--[\s\S]*?-->|<(script|style|noscript|template|svg)(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi, " ");
 }
 
 export function collectHeadings(html: string): HeadingInfo[] {
   const headingHtml = stripNonRenderedBlocks(html);
   const out: HeadingInfo[] = [];
-  const re = /<h([1-6])\b(?:[^>"']+|"[^"]*"|'[^']*')*>([\s\S]*?)<\/h\1>/gi;
+  const re = /<h([1-6])(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>([\s\S]*?)<\/h\1>/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(headingHtml))) {
     out.push({ level: Number(m[1]), text: stripTags(m[2]).replace(/\s+/g, " ").trim() });
@@ -2967,14 +2970,14 @@ export function detectNonEnglishText(text: string, lang?: string | null): boolea
 }
 
 export function extractPageLanguage(html: string): string | null {
-  const htmlTag = html.match(/<html\b(?:[^>"']+|"[^"]*"|'[^']*')*>/i)?.[0];
+  const htmlTag = html.match(/<html(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>/i)?.[0];
   const exactAttr = (tag: string, name: string): string | null => {
     const m = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
     return m ? m[1] ?? m[2] ?? m[3] ?? null : null;
   };
   const lang = htmlTag ? exactAttr(htmlTag, "lang") ?? exactAttr(htmlTag, "xml:lang") : null;
   if (lang) return lang;
-  const metaRe = /<meta\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi;
+  const metaRe = /<meta(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>/gi;
   let m: RegExpExecArray | null;
   while ((m = metaRe.exec(html))) {
     const name = (attr(m[0], "name") ?? attr(m[0], "http-equiv") ?? "").toLowerCase();
@@ -3186,12 +3189,12 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
 /* ---------------- 16. SERP preview ---------------- */
 
 export function extractTitle(html: string): string | null {
-  const m = stripNonRenderedBlocks(html).match(/<title\b(?:[^>"']+|"[^"]*"|'[^']*')*>([\s\S]*?)<\/title>/i);
+  const m = stripNonRenderedBlocks(html).match(/<title(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>([\s\S]*?)<\/title>/i);
   return m ? stripTags(m[1]).replace(/\s+/g, " ").trim() || null : null;
 }
 
 export function extractMetaDescription(html: string): string | null {
-  const re = /<meta\b(?:[^>"']+|"[^"]*"|'[^']*')*>/gi;
+  const re = /<meta(?=[\s/>])(?:[^>"']+|"[^"]*"|'[^']*')*>/gi;
   const renderedHtml = stripNonRenderedBlocks(html);
   let m: RegExpExecArray | null;
   while ((m = re.exec(renderedHtml))) {

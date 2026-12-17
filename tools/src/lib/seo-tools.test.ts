@@ -368,6 +368,42 @@ describe("quoted > inside attribute values", () => {
   });
 });
 
+describe("custom elements are not real tags (#221)", () => {
+  it("does not read a meta description from <meta-x>", () => {
+    assert.equal(
+      extractMetaDescription(`<meta-x name="description" content="hi">`),
+      null,
+    );
+    assert.equal(
+      extractMetaDescription(`<meta name="description" content="hi">`),
+      "hi",
+    );
+  });
+
+  it("does not collect <img-foo> as an image or <source-x> as a picture source", () => {
+    assert.deepEqual(collectImages(`<img-foo src="/x.jpg" alt="x">`, `${ORIGIN}/`), []);
+    const [image] = collectImages(
+      `<picture><source-x type="image/webp" srcset="/x.webp"><img src="/x.jpg" alt="x"></picture>`,
+      `${ORIGIN}/`,
+    );
+    assert.equal(image.format, "jpg");
+  });
+
+  it("does not collect <h1-x> as a heading", () => {
+    assert.deepEqual(collectHeadings(`<h1-x>Custom</h1-x><h1>Real</h1>`), [
+      { level: 1, text: "Real" },
+    ]);
+  });
+
+  it("does not collect <a-x> as a link", () => {
+    const links = collectLinks(
+      `<a-x href="/custom">Custom</a-x><a href="/real">Real</a>`,
+      `${ORIGIN}/`,
+    );
+    assert.deepEqual(links.map((l) => l.href), [`${ORIGIN}/real`]);
+  });
+});
+
 describe("SEO_TOOL_IDS", () => {
   it("lists all 19 analyzers", () => {
     assert.equal(SEO_TOOL_IDS.length, 19);
