@@ -1086,16 +1086,19 @@ function isJsonLdScript(attrs: string): boolean {
 }
 
 /**
- * Remove HTML comments and `<template>` contents, keeping every `<script>`
- * element. Structured data inside a comment or an inert template never
- * reaches a crawler, but JSON-LD itself lives in `<script>`, which
- * stripNonRenderedBlocks also removes (#202). Scripts are matched in the
- * same pass, so a `<!--` inside a script's text is not taken for a comment,
- * while a script inside a comment or a template goes with it.
+ * Remove HTML comments and `<template>`, `<noscript>` and `<svg>` contents,
+ * keeping every other `<script>` element. Structured data inside a comment or
+ * an inert template never reaches a crawler (#202); a crawler that runs
+ * scripts reads `<noscript>` as plain text, and a `<script>` inside inline SVG
+ * is an SVG script, not JSON-LD, so stripNonRenderedBlocks drops both for
+ * every other check (#233). JSON-LD itself lives in `<script>`, which
+ * stripNonRenderedBlocks also removes, hence this separate pass. Scripts are
+ * matched in the same pass, so a `<!--` inside a script's text is not taken
+ * for a comment, while a script inside one of those blocks goes with it.
  */
 function stripInertMarkup(html: string): string {
   return html.replace(
-    /<script\b[^>]*>[\s\S]*?<\/script\s*>|<!--[\s\S]*?-->|<template\b[^>]*>[\s\S]*?<\/template\s*>/gi,
+    /<script\b[^>]*>[\s\S]*?<\/script\s*>|<!--[\s\S]*?-->|<(template|noscript|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,
     (block) => (/^<script/i.test(block) ? block : " "),
   );
 }
