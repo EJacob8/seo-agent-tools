@@ -459,14 +459,11 @@ const CREDENTIALS_ERROR =
 const TAG_ATTRS = String.raw`(?:[^>"']+|"[^"]*"|'[^']*')*`;
 
 function stripTags(s: string): string {
-  return s
-    .replace(/<(?:[^>"']+|"[^"]*"|'[^']*')*>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#0?39;|&apos;/gi, "'")
+  // Decode entities in a single pass (#213): chained replaces decoded
+  // &amp; first, so the literal text "&amp;lt;" collapsed to "<" instead
+  // of "&lt;", and named/numeric entities such as &rsquo; or &#8217;
+  // were left raw in titles, headings and word counts.
+  return decodeHtmlEntities(s.replace(/<(?:[^>"']+|"[^"]*"|'[^']*')*>/g, " "))
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -2864,15 +2861,9 @@ export function extractVisibleText(html: string): string {
   // stripNonRenderedBlocks also drops HTML comments, which this used to
   // keep: draft notes in a comment inflated the word and sentence counts
   // behind the readability scores (#212).
-  return stripTags(stripNonRenderedBlocks(html))
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#0?39;|&apos;/gi, "'")
-    .replace(/\s+/g, " ")
-    .trim();
+  // stripTags already decodes entities once; decoding again here would
+  // double-decode "&amp;lt;" to "<" (#213).
+  return stripTags(stripNonRenderedBlocks(html));
 }
 
 const HTML_ENTITY_CHARS: Record<string, string> = {
@@ -2912,13 +2903,58 @@ const HTML_ENTITY_CHARS: Record<string, string> = {
   yacute: "ý",
   yuml: "ÿ",
   szlig: "ß",
+  lsquo: "\u2018",
+  rsquo: "\u2019",
+  sbquo: "\u201A",
+  ldquo: "\u201C",
+  rdquo: "\u201D",
+  bdquo: "\u201E",
+  mdash: "\u2014",
+  ndash: "\u2013",
+  hellip: "\u2026",
+  copy: "\u00A9",
+  reg: "\u00AE",
+  trade: "\u2122",
+  deg: "\u00B0",
+  plusmn: "\u00B1",
+  times: "\u00D7",
+  divide: "\u00F7",
+  middot: "\u00B7",
+  bull: "\u2022",
+  laquo: "\u00AB",
+  raquo: "\u00BB",
+  cent: "\u00A2",
+  pound: "\u00A3",
+  yen: "\u00A5",
+  euro: "\u20AC",
+  sect: "\u00A7",
+  para: "\u00B6",
+  dagger: "\u2020",
+  permil: "\u2030",
+  prime: "\u2032",
+  ensp: " ",
+  emsp: " ",
+  thinsp: " ",
+  shy: "\u00AD",
+  frac12: "\u00BD",
+  frac14: "\u00BC",
+  frac34: "\u00BE",
+  sup1: "\u00B9",
+  sup2: "\u00B2",
+  sup3: "\u00B3",
+  micro: "\u00B5",
+  iexcl: "\u00A1",
+  iquest: "\u00BF",
 };
 
 function decodeHtmlEntities(text: string): string {
-  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (entity, body: string) => {
+  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);/gi, (entity, body: string) => {
     if (body.startsWith("#")) {
       const code = body[1].toLowerCase() === "x" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
-      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+      // NUL, lone surrogates and out-of-range code points are not valid
+      // characters; browsers substitute U+FFFD for them.
+      const valid = Number.isFinite(code) && code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff);
+      return valid ? String.fromCodePoint(code) : "\uFFFD";
     }
     const key = body.toLowerCase();
     const decoded = Object.prototype.hasOwnProperty.call(HTML_ENTITY_CHARS, key) ? HTML_ENTITY_CHARS[key] : undefined;
