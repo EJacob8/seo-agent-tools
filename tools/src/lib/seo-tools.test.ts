@@ -15,6 +15,7 @@ import {
   collectImages,
   collectLinks,
   extractMetaDescription,
+  findBrokenFragmentLinks,
   isPrivateIp,
   normalizeUrl,
   runAnalyzer,
@@ -242,6 +243,30 @@ describe("collectLinks", () => {
       links.map((l) => l.href),
       [`${ORIGIN}/dir/sibling`, `${ORIGIN}/up`],
     );
+  });
+
+  it("reports dead in-page anchors whose id/name target is missing (#246)", () => {
+    const html = `<a href="#pricing">Pricing</a><a href="#faq">FAQ</a><a href="#pricing">Again</a>
+      <section id="features"></section><a href="#features">Features</a>`;
+    assert.deepEqual(findBrokenFragmentLinks(html, `${ORIGIN}/`), ["#pricing", "#faq"]);
+  });
+
+  it("accepts id and legacy name targets, bare # and #top (#246)", () => {
+    const html = `<a href="#">Top</a><a href="#top">Back to top</a><a href="#team">Team</a>
+      <a href="#legacy">Legacy</a><h2 id="team">Team</h2><a name="legacy">Old anchor</a>`;
+    assert.deepEqual(findBrokenFragmentLinks(html, `${ORIGIN}/`), []);
+  });
+
+  it("does not count a commented-out or templated id as a target (#246)", () => {
+    const html = `<a href="#pricing">Pricing</a><a href="#faq">FAQ</a>
+      <!-- <section id="pricing"></section> --><template><section id="faq"></section></template>`;
+    assert.deepEqual(findBrokenFragmentLinks(html, `${ORIGIN}/`), ["#pricing", "#faq"]);
+  });
+
+  it("decodes percent-escaped fragments and checks same-page URLs only (#246)", () => {
+    const html = `<a href="#my%20section">Mine</a><a href="/other#missing">Other page</a>
+      <a href="${ORIGIN}/guide#alsomissing">Same page, dead</a><section id="my section"></section>`;
+    assert.deepEqual(findBrokenFragmentLinks(html, `${ORIGIN}/guide`), ["#alsomissing"]);
   });
 
   it("does not read data-href/data-rel as href/rel", () => {

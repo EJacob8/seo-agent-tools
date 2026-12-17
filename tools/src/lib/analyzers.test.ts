@@ -1041,6 +1041,17 @@ describe("internal analyzer", () => {
     assert.equal(checkStatus(result, "Broken internal links (spot check)"), "fail");
     assert.match(result.summary, /1 broken in the spot check/);
   });
+
+  it("fails the broken-link spot check on dead in-page anchors (#246)", async () => {
+    const html = `<html><head><title>T</title></head><body><h1>Hi</h1>
+      <a href="#pricing">Pricing</a><a href="#faq">FAQ</a><a href="#features">Features</a>
+      <section id="features"></section></body></html>`;
+    const result = await runAnalyzer("internal", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Broken internal links (spot check)"), "fail");
+    const detail = result.checks.find((c) => c.label === "Broken internal links (spot check)")?.detail ?? "";
+    assert.match(detail, /#pricing, #faq/);
+    assert.match(result.summary, /2 broken in the spot check/);
+  });
 });
 
 describe("ai-readiness: what counts as an llms.txt (#211)", () => {
