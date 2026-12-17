@@ -22,6 +22,8 @@ import {
   extractVisibleText,
   gradeContentSecurityPolicy,
   keywordIntentSignals,
+  countKeyword,
+  hasKeyword,
   readabilityStats,
   SECURITY_HEADER_NAMES,
 } from "./seo-tools";
@@ -545,5 +547,25 @@ describe("keywordIntentSignals", () => {
   it("still matches whole words only", () => {
     assert.deepEqual(keywordIntentSignals("bestseller list"), []);
     assert.deepEqual(keywordIntentSignals("apple"), []);
+  });
+});
+
+describe("countKeyword / hasKeyword (#248)", () => {
+  it("matches the keyword as a whole word, not inside a longer one", () => {
+    assert.equal(countKeyword("category, categories and subcategory", "cat"), 0);
+    assert.equal(hasKeyword("concatenate", "cat"), false);
+    assert.equal(countKeyword("A cat. Two cats? The cat-flap", "cat"), 2);
+  });
+
+  it("matches a phrase across any whitespace and ignores case", () => {
+    assert.equal(countKeyword("SEO  Audit and seo\naudit", "seo audit"), 2);
+    assert.equal(hasKeyword("seo auditing", "seo audit"), false);
+  });
+
+  it("treats regex characters in the keyword literally and works outside ASCII", () => {
+    assert.equal(countKeyword("Learn c++ and C++20, not c", "c++"), 1);
+    assert.equal(countKeyword("node.js or nodexjs", "node.js"), 1);
+    assert.equal(countKeyword("Café menu; cafés", "café"), 1);
+    assert.equal(countKeyword("anything", "   "), 0);
   });
 });
