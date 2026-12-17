@@ -243,3 +243,26 @@ describe("real-world files", () => {
     assert.equal(blocks(txt, "Bot", "/hello-world/"), false);
   });
 });
+
+describe("UTF-8 BOM (issue #209)", () => {
+  it("a BOM before the first User-agent keeps that group", () => {
+    const txt = "\ufeffUser-agent: GPTBot\nDisallow: /\n";
+    assert.equal(blocks(txt, "GPTBot", "/"), true);
+    assert.equal(blocks(txt, "OtherBot", "/"), false);
+  });
+
+  it("a BOM before a leading Sitemap line keeps the sitemap", () => {
+    const parsed = parseRobotsFull(
+      "\ufeffSitemap: https://example.com/sitemap.xml\n" +
+        "User-agent: *\nDisallow: /private\n",
+    );
+    assert.deepEqual(parsed.sitemaps, ["https://example.com/sitemap.xml"]);
+    assert.equal(robotsBlocks(parsed, "Bot", "/private"), true);
+  });
+
+  it("a BOM-only file parses as empty", () => {
+    const parsed = parseRobotsFull("\ufeff");
+    assert.deepEqual(parsed.groups, []);
+    assert.deepEqual(parsed.sitemaps, []);
+  });
+});

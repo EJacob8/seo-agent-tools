@@ -729,6 +729,11 @@ export const ROBOTS_MAX_BYTES = 500 * 1024;
 export function parseRobotsFull(text: string): RobotsParsed {
   const groups: RobotsGroup[] = [];
   const sitemaps: string[] = [];
+  // A UTF-8 BOM (common from Windows editors) would otherwise make
+  // the first key "\ufeffuser-agent" and silently drop the first
+  // group. Strip it up front, before the byte cap, mirroring
+  // BotView's parse_robots().
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   // RFC 9309 §2.5: content past the 500 KiB cap is ignored. Slice by bytes
   // (not code units) so a multi-byte character split by the cap is dropped
   // by the decoder instead of corrupting the parse.
