@@ -2324,9 +2324,15 @@ const KEYWORD_INTENT_SIGNALS: { intent: KeywordIntent; words: string[] }[] = [
   { intent: "navigational", words: ["login", "sign in", "download", "official", "app"] },
 ];
 
-/** The intent signal words a keyword contains, grouped by category. */
+/**
+ * The intent signal words a keyword contains, grouped by category. The
+ * keyword is split into words on anything that isn't a letter or digit, so
+ * punctuation and hyphens don't hide a signal: "buy shoes?", "(best) tools"
+ * and "plumber near-me" read as "buy", "best" and "near me" (#249).
+ */
 export function keywordIntentSignals(keyword: string): { intent: KeywordIntent; words: string[] }[] {
-  const kw = ` ${keyword.toLowerCase().trim()} `;
+  const tokens = keyword.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const kw = ` ${tokens.join(" ")} `;
   return KEYWORD_INTENT_SIGNALS.map(({ intent, words }) => ({
     intent,
     words: words.filter((w) => kw.includes(` ${w} `)),
