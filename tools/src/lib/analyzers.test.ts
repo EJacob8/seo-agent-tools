@@ -124,6 +124,44 @@ describe("technical analyzer", () => {
       /https:\/\/example\.com\/missing returns HTTP 404/,
     );
   });
+
+  it("skips an empty canonical and uses the valid one after it", async (t) => {
+    const page = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="">\n<link rel="canonical" href="https://example.com/">',
+    );
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } }));
+    t.after(restore);
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Canonical URL"), "pass");
+    assert.equal(checkStatus(result, "Canonical target valid"), "pass");
+  });
+
+  it("warns when two canonical tags declare different URLs", async (t) => {
+    const page = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="https://example.com/">\n<link rel="canonical" href="https://example.com/other">',
+    );
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } }));
+    t.after(restore);
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Canonical URL"), "warn");
+    assert.match(
+      result.checks.find((c) => c.label === "Canonical URL")?.detail ?? "",
+      /2 canonical link tags declare 2 different URLs/,
+    );
+  });
+
+  it("does not warn when the same canonical is declared twice", async (t) => {
+    const page = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="https://example.com/">\n<link rel="canonical" href="https://example.com/">',
+    );
+    const restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: page } }));
+    t.after(restore);
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Canonical URL"), "pass");
+  });
 });
 
 describe("schema analyzer", () => {
@@ -431,6 +469,27 @@ describe("meta-tags analyzer", () => {
     assert.equal(checkStatus(result, "Open Graph title"), "fail");
     assert.equal(checkStatus(result, "Viewport"), "fail");
     assert.match(result.summary, /core tag\(s\) missing/);
+  });
+
+  it("warns on conflicting canonicals and skips an empty first canonical", async (t) => {
+    const conflicting = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="https://example.com/">\n<link rel="canonical" href="https://example.com/other">',
+    );
+    let restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: conflicting } }));
+    t.after(restore);
+    let result = await runSeoCheck("metatags", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Canonical URL"), "warn");
+    restore();
+
+    const emptyFirst = GOOD_HTML.replace(
+      '<link rel="canonical" href="https://example.com/">',
+      '<link rel="canonical" href="  ">\n<link rel="canonical" href="https://example.com/">',
+    );
+    restore = installFetchStub(goodPageRoutes({ [`${ORIGIN}/`]: { status: 200, body: emptyFirst } }));
+    t.after(restore);
+    result = await runSeoCheck("metatags", { url: `${ORIGIN}/` });
+    assert.equal(checkStatus(result, "Canonical URL"), "pass");
   });
 });
 
