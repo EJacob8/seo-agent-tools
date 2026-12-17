@@ -68,6 +68,29 @@ describe("extractVisibleText", () => {
     assert.equal(extractVisibleText(`<p>Fish &amp; Chips &lt;3</p>`), "Fish & Chips <3");
   });
 
+  it("decodes entities once, in a single pass (#213)", () => {
+    // "&amp;lt;" is the literal text "&lt;", not "<": decoding &amp;
+    // first and then &lt; (the old chained replaces) double-decoded it.
+    assert.equal(
+      extractVisibleText(`<p>Fish &amp;lt; Chips &rsquo;n&#8217; more</p>`),
+      "Fish &lt; Chips \u2019n\u2019 more",
+    );
+    assert.equal(extractVisibleText(`<p>&amp;amp; &amp;#8217;</p>`), "&amp; &#8217;");
+    assert.equal(
+      extractTitle(`<title>Fish &amp;lt; Chips &rsquo;n&#8217; more</title>`),
+      "Fish &lt; Chips \u2019n\u2019 more",
+    );
+  });
+
+  it("decodes named, decimal and hex entities, leaving unknown ones raw (#213)", () => {
+    assert.equal(
+      extractVisibleText(`<p>Wait&hellip; a&mdash;b &#x2019; &#39; &quot;q&quot; &copy; &frac12;</p>`),
+      "Wait\u2026 a\u2014b \u2019 ' \"q\" \u00A9 \u00BD",
+    );
+    assert.equal(extractVisibleText(`<p>&nosuchentity; stays</p>`), "&nosuchentity; stays");
+    assert.equal(extractVisibleText(`<p>a&nbsp;&nbsp;b</p>`), "a b");
+  });
+
   it("drops HTML comments that hold markup, a > or an apostrophe (#212)", () => {
     assert.equal(extractVisibleText(`<!-- <p>Old intro paragraph. It was long.</p> --><p>Short text.</p>`), "Short text.");
     assert.equal(extractVisibleText(`<!-- if a > b, rewrite this. --><p>Short text.</p>`), "Short text.");
