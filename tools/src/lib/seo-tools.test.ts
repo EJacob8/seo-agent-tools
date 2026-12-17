@@ -117,6 +117,16 @@ describe("isPrivateIp — IPv6 and unparseable input", () => {
     ["64:ff9b::10.0.0.1", true], // NAT64 embedded private
     ["64:ff9b::8.8.8.8", false], // NAT64 embedded public
     ["64:ff9b:1::1", true], // NAT64 local-use
+    ["2002:7f00:0001::", true], // 6to4 embedding 127.0.0.1 (#220)
+    ["2002:0a00:0001::1", true], // 6to4 embedding 10.0.0.1
+    ["2002:0808:0808::1", true], // 6to4 is special-use even for a public embedded IPv4
+    ["2001::1", true], // Teredo 2001::/32
+    ["2001:0000:4136:e378:8000:63bf:3fff:fdd2", true], // Teredo, fully expanded
+    ["fec0::1", true], // site-local fec0::/10 (deprecated)
+    ["feff::1", true], // top of fec0::/10
+    ["100::1", true], // discard-only 100::/64
+    ["0100::dead:beef", true], // discard-only, explicit leading zero
+    ["2001:2::1", true], // benchmarking 2001:2::/48
     ["2001:4860:4860::8888", false], // Google public DNS
     ["2606:4700:4700::1111", false], // Cloudflare public DNS
     ["not-an-ip", true], // unparseable input is treated as unsafe
@@ -145,6 +155,8 @@ describe("assertSafeUrl — SSRF guard", () => {
     assert.match((await assertSafeUrl(new URL("http://[::127.0.0.1]/"))) ?? "", /Private, loopback/);
     assert.match((await assertSafeUrl(new URL("http://[64:ff9b::7f00:1]/"))) ?? "", /Private, loopback/);
     assert.match((await assertSafeUrl(new URL("http://[fe80::1]/"))) ?? "", /Private, loopback/);
+    assert.match((await assertSafeUrl(new URL("http://[2002:7f00:1::]/"))) ?? "", /Private, loopback/);
+    assert.match((await assertSafeUrl(new URL("http://[fec0::1]/"))) ?? "", /Private, loopback/);
   });
 
   it("rejects non-http(s) schemes", async () => {
