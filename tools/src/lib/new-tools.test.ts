@@ -67,6 +67,19 @@ describe("extractVisibleText", () => {
   it("decodes the common entities", () => {
     assert.equal(extractVisibleText(`<p>Fish &amp; Chips &lt;3</p>`), "Fish & Chips <3");
   });
+
+  it("drops HTML comments that hold markup, a > or an apostrophe (#212)", () => {
+    assert.equal(extractVisibleText(`<!-- <p>Old intro paragraph. It was long.</p> --><p>Short text.</p>`), "Short text.");
+    assert.equal(extractVisibleText(`<!-- if a > b, rewrite this. --><p>Short text.</p>`), "Short text.");
+    assert.equal(extractVisibleText(`<!-- don't ship this draft. Really. --><p>Short text.</p>`), "Short text.");
+    assert.equal(extractVisibleText(`<p>One</p><!--\n <h2>multi</h2>\n line --><script>var s = "<!--";</script><p>two</p>`), "One two");
+  });
+
+  it("gives readabilityStats only the rendered text (#212)", () => {
+    const stats = readabilityStats(extractVisibleText(`<!-- <p>TODO: rewrite this whole section soon. More draft notes here.</p> --><p>Short text.</p>`));
+    assert.equal(stats.words, 2);
+    assert.equal(stats.sentences, 1);
+  });
 });
 
 describe("detectNonEnglishText", () => {
